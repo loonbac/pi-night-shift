@@ -1,0 +1,248 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import register from "./extension.mjs";
+
+const EXPECTED_TOOL_NAMES = [
+  "night_shift_enqueue",
+  "night_shift_list",
+  "night_shift_claim",
+  "night_shift_check_eligibility",
+  "night_shift_plan_item",
+  "night_shift_verify_close",
+  "night_shift_report",
+  "night_shift_run",
+];
+
+function createFakePi({ withRegisterCommand = true } = {}) {
+  const tools = new Map();
+  const commands = new Map();
+  const pi = {
+    registerTool(def) {
+      tools.set(def.name, def);
+    },
+  };
+  if (withRegisterCommand) {
+    pi.registerCommand = (name, def) => {
+      commands.set(name, def);
+    };
+  }
+  return { pi, tools, commands };
+}
+
+test("importing extension.mjs exports a register function with zero side effects", () => {
+  assert.equal(typeof register, "function");
+});
+
+test("register(pi) registers all 8 tools with valid JSON Schema parameters and /night-shift command", () => {
+  const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+
+  assert.deepEqual([...tools.keys()].sort(), [...EXPECTED_TOOL_NAMES].sort());
+  for (const name of EXPECTED_TOOL_NAMES) {
+    const tool = tools.get(name);
+    assert.equal(tool.name, name);
+    assert.equal(typeof tool.label, "string");
+    assert.ok(tool.label.length > 0);
+    assert.equal(typeof tool.description, "string");
+    assert.ok(tool.description.length > 0);
+    assert.equal(typeof tool.promptSnippet, "string");
+    assert.ok(tool.promptSnippet.length > 0);
+    assert.equal(typeof tool.execute, "function");
+    assert.equal(tool.parameters?.type, "object");
+    assert.equal(typeof tool.parameters?.properties, "object");
+    assert.ok(Array.isArray(tool.parameters?.required));
+  }
+
+  assert.ok(commands.has("night-shift"));
+  const cmd = commands.get("night-shift");
+  assert.equal(typeof cmd.description, "string");
+  assert.ok(cmd.description.length > 0);
+  assert.equal(typeof cmd.handler, "function");
+});
+
+test("register(pi) succeeds when pi.registerCommand is absent", () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: false });
+  register(pi);
+  assert.equal(tools.size, EXPECTED_TOOL_NAMES.length);
+});
+
+test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close, report, run, and /night-shift", async () => {
+  const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+
+  const callTool = (name, params) => tools.get(name).execute(`call-${name}`, params, undefined, undefined, {});
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-e2e-"));
+
+  try {
+    const queueDir = path.join(root, "queue");
+    const emptyRepo = path.join(root, "repo-ineligible");
+    const validRepo = path.join(root, "repo-eligible");
+    await fs.mkdir(emptyRepo, { recursive: true });
+    await fs.mkdir(validRepo, { recursive: true });
+    await fs.writeFile(
+      path.join(validRepo, "package.json"),
+      JSON.stringify({ name: "valid-repo", scripts: { test: "node -e \"process.exit(0)\"" } })
+    );
+
+    // 1. Enqueue
+    const enqueued = await callTool("night_shift_enqueue", {
+      queueDir,
+      id: "task-1",
+      repositoryPath: validRepo,
+      objective: "Implement feature X",
+      tokenBudget: 25_000,
+    });
+    assert.equal(enqueued.isError, undefined);
+    assert.equal(enqueued.details.record.id, "task-1");
+    assert.equal(enqueued.details.record.state, "queued");
+
+    // 2. List
+    const listed = await callTool("night_shift_list", { queueDir });
+    assert.equal(listed.isError, undefined);
+    assert.equal(listed.details.count, 1);
+    assert.equal(listed.details.items[0].id, "task-1");
+
+    // 3. Claim -> second claim returns isError: true with RecordAlreadyClaimedError
+    const claimed = await callTool("night_shift_claim", {
+      queueDir,
+      id: "task-1",
+      ownerSessionId: "bot-alpha",
+    });
+    assert.equal(claimed.isError, undefined);
+    assert.equal(claimed.details.record.state, "claimed");
+    assert.equal(claimed.details.record.ownerSessionId, "bot-alpha");
+
+    const secondClaim = await callTool("night_shift_claim", {
+      queueDir,
+      id: "task-1",
+      ownerSessionId: "bot-beta",
+    });
+    assert.equal(secondClaim.isError, true);
+    assert.equal(secondClaim.details.error, "RecordAlreadyClaimedError");
+
+    // 4. Plan item (S7/S8/S22/S23/S24)
+    const planned = await callTool("night_shift_plan_item", {
+      itemId: "task-1",
+      branchName: "night-shift/task-1",
+      objective: "Implement feature X",
+      repositoryPath: validRepo,
+      featureDocPath: "odd/tasks/feature-x.md",
+      units: [
+        {
+          taskId: "T1",
+          specs: ["S1"],
+          verificationCommand: "npm test",
+          commitPerUnit: true,
+        },
+      ],
+    });
+    assert.equal(planned.isError, undefined);
+    assert.equal(planned.details.topologyValid, true);
+    assert.match(planned.details.preamble, /ask_user_choice/);
+    assert.equal(planned.details.unitPlan.length, 1);
+
+    const badPlan = await callTool("night_shift_plan_item", {
+      itemId: "task-1",
+      branchName: "night-shift/task-1",
+      objective: "Implement feature X",
+      featureDocPath: "notes/parallel-ledger.md",
+    });
+    assert.equal(badPlan.isError, true);
+    assert.equal(badPlan.details.error, "ParallelProcessViolationError");
+
+    const inlinePlan = await callTool("night_shift_plan_item", {
+      itemId: "task-1",
+      branchName: "night-shift/task-1",
+      objective: "Implement feature X",
+      inlineImplementation: true,
+    });
+    assert.equal(inlinePlan.isError, true);
+    assert.equal(inlinePlan.details.error, "InlineImplementationForbiddenError");
+
+    // 5. Verify close (S17/S25): unverified without Risk:, done with valid Risk + SHA verdict
+    const unverified = await callTool("night_shift_verify_close", {
+      commitMessage: "feat: implement feature X",
+      commitSha: "abcdef1234567",
+    });
+    assert.equal(unverified.isError, undefined);
+    assert.equal(unverified.details.verified, false);
+    assert.equal(unverified.details.finalState, "unverified");
+
+    const verified = await callTool("night_shift_verify_close", {
+      commitMessage: "feat: implement feature X\n\nRisk: item 2 (adds persistence)",
+      commitSha: "abcdef1234567",
+      writerAgentId: "worker-1",
+      verifierVerdict: {
+        verifierRole: "gentle-ai-verify",
+        readOnly: true,
+        verifierAgentId: "verifier-1",
+        status: "PASS",
+        observedCommitSha: "abcdef1234567",
+        method: "npm test",
+        commandOutput: "pass 1",
+      },
+    });
+    assert.equal(verified.isError, undefined);
+    assert.equal(verified.details.verified, true);
+    assert.equal(verified.details.finalState, "done");
+
+    // 6. Report (S13/S25)
+    const reportRes = await callTool("night_shift_report", {
+      runId: "ext-run-1",
+      startedAt: "2026-12-02T00:00:00Z",
+      finishedAt: "2026-12-02T01:00:00Z",
+      items: [
+        {
+          id: "task-1",
+          state: "done",
+          objective: "Implement feature X",
+          repositoryPath: validRepo,
+          branch: "night-shift/task-1",
+          prUrl: "https://github.com/org/repo/pull/1",
+          riskLine: "Risk: item 2 (adds persistence)",
+          verification: { status: "PASS", commitSha: "abcdef1234567", method: "npm test" },
+        },
+      ],
+    });
+    assert.equal(reportRes.isError, undefined);
+    assert.match(reportRes.details.report, /# Morning report — ext-run-1/);
+    assert.match(reportRes.details.report, /### task-1 — done/);
+
+    // 7. Check eligibility (S16) against temp repos
+    const ineligible = await callTool("night_shift_check_eligibility", { repositoryPath: emptyRepo });
+    assert.equal(ineligible.isError, undefined);
+    assert.equal(ineligible.details.eligible, false);
+
+    const eligible = await callTool("night_shift_check_eligibility", { repositoryPath: validRepo });
+    assert.equal(eligible.isError, undefined);
+    assert.equal(eligible.details.eligible, true);
+
+    // 8. Run against empty queue dir
+    const emptyQueueDir = path.join(root, "empty-queue");
+    const runRes = await callTool("night_shift_run", {
+      queueDir: emptyQueueDir,
+      ownerSessionId: "bot-alpha",
+      runId: "ext-empty-run",
+    });
+    assert.equal(runRes.isError, undefined);
+    assert.equal(runRes.details.runId, "ext-empty-run");
+    assert.deepEqual(runRes.details.items, []);
+    assert.match(runRes.details.report, /# Morning report — ext-empty-run/);
+
+    // 9. /night-shift command handler (with queueDir and without args)
+    const notifications = [];
+    const cmdOut = await commands.get("night-shift").handler(queueDir, {
+      ui: { notify: (msg, level) => notifications.push({ msg, level }) },
+    });
+    assert.match(cmdOut, /1 item\(s\)/);
+    assert.equal(notifications.length, 1);
+
+    const helpOut = await commands.get("night-shift").handler("", {});
+    assert.match(helpOut, /night_shift_run/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

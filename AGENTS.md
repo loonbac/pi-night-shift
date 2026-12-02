@@ -21,11 +21,18 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
 
   | Ruta | Responsabilidad | API pública |
   | :--- | :--- | :--- |
-  | `extension.mjs` | Punto de entrada que Pi carga; registra las tools del runner | tools de Pi |
-  | `lib/queue/` | Registro de trabajo, claim atómico, transiciones tipadas | `claim`, `transition` |
-  | `lib/session/` | Lanzamiento de la sesión TUI por ítem, modo y verificación | `launch` |
-  | `lib/watchdog/` | Tope de rondas, inactividad, avance al bloquear | `watch` |
-  | `lib/report/` | Reporte de la mañana | `render` |
+  | `extension.mjs` | Punto de entrada que Pi carga; registra las 8 tools y `/night-shift` | `register` (default) |
+  | `lib/queue/` | Registro de trabajo, claim atómico, transiciones tipadas (T1: S1–S3) | `createRecord`, `readRecord`, `listRecords`, `claimRecord` (`claim`), `transitionRecord` (`transition`), `advanceRecord` |
+  | `lib/session/` | Sesión Pi TUI interactiva en `tmux`, worktree dedicado y verificación `super-yolo` (T2: S4–S6, S9) | `launchSession` (`launch`), `createWorktree`, `removeWorktree`, `verifySuperYoloMode` |
+  | `lib/preamble/` | Preámbulo nocturno, decisiones en `## Log`, reversibilidad y defectos repetidos (T3/T11: S7–S8, S19, S21, S23) | `buildNightPreamble`, `buildOddStep3Replacement`, `formatDecisionLogEntry`, `parseDecisionLogEntries`, `appendDecisionToFeatureDoc`, `classifyActionReversibility`, `evaluateRepeatedDefects` |
+  | `lib/watchdog/` | Tope de rondas, inactividad, consentimiento y avance al bloquear (T4: S9–S10, S15) | `watchItem` (`watch`), `revertItemWorktree`, `runBoundedQueuePass` |
+  | `lib/delivery/` | Entrega acotada (commit/push/PR), rechazo de merge/deploy/release/cierre y passthrough de consentimiento (T5: S11–S12, S15) | `deliverWorkUnit`, `assertPermittedDeliveryAction`, `assertSafeDeliveryCommand`, `inspectHumanGate`, `assertNoAutoConsent` |
+  | `lib/report/` | Renderizado determinista del reporte de la mañana (T6: S13, S25) | `renderMorningReport` (`render`), `REPORT_ITEM_STATES` |
+  | `lib/coordination/` | Mensajería entre bots por transporte de orquestador y guardia de topología ODD nativa (T7: S14, S22) | `sendBotMessage`, `consultBot`, `assertOddNativeTopology` |
+  | `lib/eligibility/` | Comprobación de elegibilidad del repositorio (ruta ejecutable de verificación) (T8: S16) | `detectVerificationPath`, `checkRepositoryEligibility`, `assertRepositoryEligible` |
+  | `lib/verification/` | Puerta de cierre de tarea (`Risk:` + veredicto `gentle-ai-verify` con SHA) (T9: S17, S25) | `parseRiskLine`, `validateVerifierVerdict`, `evaluateTaskClose`, `assertTaskCloseVerified` |
+  | `lib/orchestration/` | Encuadre de sesión orquestadora ODD por unidades verificables y fan-out acotado (T10: S18, S20, S24) | `buildOddUnitPlan`, `frameWorkerBrief`, `validateFanOutBatch`, `aggregateWorkerResults` |
+  | `lib/runner/` | Orquestación de punta a punta de una pasada nocturna componiendo módulos vía `public.mjs` (T1–T11: S1–S25) | `runNightShift` (`run`) |
   | `odd/tasks/` | Documentos de feature que ODD lee y la delegación exige | — |
 
 - **No editar a mano:** nada generado. `odd/tasks/*.md` los escribe el agente como parte

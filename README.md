@@ -14,10 +14,59 @@ las alternativas descartadas. Todo lo demás de ODD queda intacto.
 
 - No reimplementa la orquestación de Gentle AI. El coordinador es el orquestador ODD, el
   registro de tareas es `odd/tasks/<feature>.md`, y la delegación pasa por `subagent_run`
-  con los roles `gentle-ai-worker` y `gentle-ai-verify`.
-- No mergea, no despliega, no publica, no borra datos. Eso es del humano.
-- No corre en `--print`. Gentle AI solo concede modos elevados a una TUI interactiva.
+  con los roles `gentle-ai-worker` y `gentle-ai-verify` (S22/S24).
+- No mergea, no despliega, no publica, no cierra issues y no borra datos. Entrega solo
+  commit, push en rama dedicada y PR; todo lo irreversible queda para el humano (S11/S12/S21).
+- No auto-responde consentimiento de proveedor, autorización de mantenimiento ni tokens
+  opacos (S15).
+- No corre en `--print`. Gentle AI solo concede modos elevados a una TUI interactiva (S5).
 
-## Estado
+## Tools y comando de Pi (`extension.mjs`)
 
-Diseño completo, implementación en curso. Ver `odd/tasks/night-shift.md`.
+Al cargarse como extensión ESM de Pi (cero dependencias de runtime y cero efectos al
+importar), `extension.mjs` registra el comando `/night-shift` y 8 tools:
+
+| Tool | Propósito | Specs |
+| :--- | :--- | :--- |
+| `night_shift_enqueue` | Crea un registro de trabajo `queued` en `queueDir` | S1–S2 |
+| `night_shift_list` | Lista registros de `queueDir` (con filtro opcional por estado) | S1 |
+| `night_shift_claim` | Reclama atómicamente un ítem `queued` para una sesión | S3 |
+| `night_shift_check_eligibility` | Comprueba que el repositorio tenga una ruta ejecutable y verde de verificación | S16 |
+| `night_shift_plan_item` | Valida topología ODD nativa, genera el preámbulo nocturno y opcionalmente valida el plan de unidades | S7–S8, S18, S22–S24 |
+| `night_shift_verify_close` | Evalúa la puerta de cierre: línea `Risk:` y veredicto independiente `gentle-ai-verify` con SHA | S17, S25 |
+| `night_shift_report` | Renderiza el reporte determinista de la mañana en Markdown | S13, S25 |
+| `night_shift_run` | Ejecuta una pasada nocturna acotada sobre `queueDir` y devuelve el reporte | S1–S25 |
+
+## Arquitectura modular
+
+Cada capacidad vive en su propia carpeta bajo `lib/` y solo se importa desde fuera por su
+barrel `public.mjs`:
+
+- `lib/queue/` — registros JSON de cola, claim atómico y máquina de estados explícita (`queued`, `claimed`, `working`, `blocked`, `review`, `failed`, `done`).
+- `lib/session/` — creación de worktree dedicado por ítem, sesión `tmux` interactiva y verificación de `/gentle:mode super-yolo`.
+- `lib/preamble/` — preámbulo nocturno sin preguntas interactivas, reemplazo de ODD paso 3 en `## Log`, clasificación reversible/irreversible y escalado de defectos repetidos.
+- `lib/watchdog/` — tope de rondas de reparación, timeout de inactividad, parada inmediata ante consentimiento y avance de cola sin bloqueo.
+- `lib/delivery/` — entrega acotada (commit + push no-force + PR), rechazo de acciones prohibidas fuera del prompt e inspector de puertas humanas.
+- `lib/report/` — renderizado puro y determinista del reporte de la mañana (con regla S25 de degradación a `unverified`).
+- `lib/coordination/` — mensajería entre bots exclusivamente por el transporte del orquestador Pi y guardia de topología ODD nativa.
+- `lib/eligibility/` — detección y ejecución de la ruta de verificación del repositorio antes de admitir trabajo desatendido.
+- `lib/verification/` — parser de `Risk:` y validador de veredictos `gentle-ai-verify` con SHA de commit observado.
+- `lib/orchestration/` — plan de unidades verificables, briefs acotados con worktrees disjuntos y agregación de resultados probados.
+- `lib/runner/` — `runNightShift`, que compone los 10 módulos anteriores vía `public.mjs` en una pasada completa.
+
+## Verificación
+
+Requiere Node.js `>=22.19.0`. Ejecutar la suite completa:
+
+```bash
+node --test
+```
+
+Ejecutar solo las pruebas del runner y la extensión de Pi:
+
+```bash
+node --test lib/runner/*.test.mjs extension.test.mjs
+```
+
+Ver la especificación completa en `odd/tasks/night-shift.md` y las convenciones del
+repositorio en `AGENTS.md`.
