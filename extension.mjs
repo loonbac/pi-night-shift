@@ -352,8 +352,18 @@ export default function register(pi) {
         },
         maxRepairRounds: { type: "number", description: "Maximum repair rounds per item (S10)" },
         inactivityTimeoutMs: { type: "number", description: "Inactivity timeout in ms per item (S10)" },
+        maxDurationMs: {
+          type: "number",
+          description: "Optional wall-clock cap in ms per item; the item is blocked/failed at the cap even if active (S10). Defaults to 30 minutes (1800000).",
+        },
         baseBranch: { type: "string", description: "Base branch for PR creation" },
         runId: { type: "string", description: "Optional run identifier" },
+        piArgs: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional CLI arguments for spawned pi sessions (e.g. --model; headless flags like --print/-p are rejected by S5)",
+        },
       },
       required: ["queueDir", "ownerSessionId"],
       additionalProperties: false,
