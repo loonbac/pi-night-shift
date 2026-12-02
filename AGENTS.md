@@ -4,24 +4,32 @@ Objetivo único: encontrar el archivo exacto, cambiar solo eso y **no romper otr
 Este archivo contiene solo las convenciones propias de estos proyectos. Las reglas de git,
 revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí.
 
-## 0. Mapa de este repositorio (rellenar por repo)
+## 0. Mapa de este repositorio
 
-- **Stack:** <!-- lenguaje, framework, gestor de paquetes -->
+- **Stack:** JavaScript/Node ESM. Sin bundler ni transpilador: Pi carga `extension.mjs`
+  directamente. Dependencias de desarrollo únicamente; el runtime es el que provee Pi.
 - **Comandos:**
-  - Prueba de un archivo: `<!-- comando -->`
-  - Pruebas completas: `<!-- comando -->`
-  - Lint / tipos: `<!-- comando -->`
-  - Build: `<!-- comando -->`
-- **Checks:** <!-- linter y archivo de configuración; reglas propias y dónde viven; CI -->
-- **CI local:** `ci/ci-local` (sección 9). <!-- qué queda en CI remoto porque no corre en Linux, y por qué -->
-  (si no hay, ver sección 7, paso 2)
+  - Prueba de un archivo: `node --test <archivo>.test.mjs`
+  - Pruebas completas: `node --test`
+  - Lint / tipos: `npx eslint .` (si no hay configuración, no inventar una)
+  - Build: no hay. Un paquete de Pi no se compila; se carga tal cual.
+- **Checks:** `node --test` y `npx eslint .`. Sin CI remoto por ahora: las pruebas
+  corren antes del commit (sección 9).
+- **CI local:** no adoptado todavía. Al adoptarlo, copiar el kit de
+  `~/plantilla-ci-local/` y escribir `ci/checks` con `node --test` y el lint.
 - **Módulos:**
 
   | Ruta | Responsabilidad | API pública |
   | :--- | :--- | :--- |
-  | `src/modules/<modulo>/` | <!-- una frase --> | `public.*` |
+  | `extension.mjs` | Punto de entrada que Pi carga; registra las tools del runner | tools de Pi |
+  | `lib/queue/` | Registro de trabajo, claim atómico, transiciones tipadas | `claim`, `transition` |
+  | `lib/session/` | Lanzamiento de la sesión TUI por ítem, modo y verificación | `launch` |
+  | `lib/watchdog/` | Tope de rondas, inactividad, avance al bloquear | `watch` |
+  | `lib/report/` | Reporte de la mañana | `render` |
+  | `odd/tasks/` | Documentos de feature que ODD lee y la delegación exige | — |
 
-- **No editar a mano:** <!-- código generado (y comando para regenerarlo), migraciones aplicadas, vendor -->
+- **No editar a mano:** nada generado. `odd/tasks/*.md` los escribe el agente como parte
+  de ODD, no se regeneran con un comando.
 
 Si el mapa está incompleto o es incorrecto, corregirlo en el mismo cambio que lo descubre.
 
