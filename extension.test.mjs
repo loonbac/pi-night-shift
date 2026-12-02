@@ -69,6 +69,22 @@ test("register(pi) succeeds when pi.registerCommand is absent", () => {
   assert.equal(tools.size, EXPECTED_TOOL_NAMES.length);
 });
 
+test("night_shift_run schema exposes optional piArgs as an array of strings", () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_run");
+  const piArgs = tool.parameters.properties.piArgs;
+  assert.ok(piArgs, "night_shift_run must declare piArgs");
+  assert.equal(piArgs.type, "array");
+  assert.deepEqual(piArgs.items, { type: "string" });
+  assert.equal(
+    piArgs.description,
+    "Optional CLI arguments for spawned pi sessions (e.g. --model; headless flags like --print/-p are rejected by S5)"
+  );
+  assert.ok(!tool.parameters.required.includes("piArgs"), "piArgs must remain optional");
+  assert.equal(tool.parameters.additionalProperties, false);
+});
+
 test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close, report, run, and /night-shift", async () => {
   const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
   register(pi);
@@ -220,17 +236,27 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
     assert.equal(eligible.isError, undefined);
     assert.equal(eligible.details.eligible, true);
 
-    // 8. Run against empty queue dir
+    // 8. Run against empty queue dir, with optional piArgs passed through the tool
     const emptyQueueDir = path.join(root, "empty-queue");
     const runRes = await callTool("night_shift_run", {
       queueDir: emptyQueueDir,
       ownerSessionId: "bot-alpha",
       runId: "ext-empty-run",
+      piArgs: ["--model", "provider/id"],
     });
     assert.equal(runRes.isError, undefined);
     assert.equal(runRes.details.runId, "ext-empty-run");
     assert.deepEqual(runRes.details.items, []);
     assert.match(runRes.details.report, /# Morning report — ext-empty-run/);
+
+    // 8b. Non-array piArgs through the tool surfaces as a TypeError tool failure
+    const badPiArgsRes = await callTool("night_shift_run", {
+      queueDir: emptyQueueDir,
+      ownerSessionId: "bot-alpha",
+      piArgs: "--model",
+    });
+    assert.equal(badPiArgsRes.isError, true);
+    assert.equal(badPiArgsRes.details.error, "TypeError");
 
     // 9. /night-shift command handler (with queueDir and without args)
     const notifications = [];
@@ -242,6 +268,35 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
 
     const helpOut = await commands.get("night-shift").handler("", {});
     assert.match(helpOut, /night_shift_run/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("night_shift_run schema exposes optional maxDurationMs (type number) and forwards it to runNightShift", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_run");
+  const maxDurationMs = tool.parameters.properties.maxDurationMs;
+  assert.ok(maxDurationMs, "night_shift_run must declare maxDurationMs");
+  assert.equal(maxDurationMs.type, "number");
+  assert.ok(!tool.parameters.required.includes("maxDurationMs"), "maxDurationMs must remain optional");
+  assert.equal(tool.parameters.additionalProperties, false);
+
+  // Forwarding: an invalid maxDurationMs passed through the tool reaches
+  // runNightShift validation and surfaces as a TypeError tool failure.
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-maxdur-"));
+  try {
+    const bad = await tool.execute(
+      "call-run-maxdur-bad",
+      { queueDir: path.join(root, "queue"), ownerSessionId: "bot-alpha", maxDurationMs: -1 },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(bad.isError, true);
+    assert.equal(bad.details.error, "TypeError");
+    assert.match(bad.details.message, /maxDurationMs/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

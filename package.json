@@ -5,6 +5,9 @@
   "keywords": ["pi-package", "gentle-ai", "odd", "agents"],
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "engines": {
     "node": ">=22.19.0"
   },
