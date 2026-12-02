@@ -130,17 +130,17 @@ carrying the observed commit SHA, is reported as unverified rather than done.
 
 | ID | Specs | Route | Commit |
 | --- | --- | --- | --- |
-| T1 | S1 S2 S3 | writer: record model, atomic claim, transition function, tests | — |
-| T2 | S4 S5 S6 | writer: session launcher (tmux + TUI), mode verification, worktree per item | — |
-| T3 | S7 S8 | writer: night preamble, decision ledger format | — |
-| T4 | S9 S10 | writer: watchdog, repair cap, inactivity, advance-on-block | — |
-| T5 | S11 S12 S15 | writer: delivery (commit/push/PR), merge refusal, consent passthrough | — |
-| T6 | S13 | writer: morning report renderer | — |
-| T7 | S14 S22 | writer: inter-bot messaging through the orchestrator transport; assert no parallel ledger | — |
-| T8 | S16 | writer: repository eligibility check (verification path exists and runs) | — |
-| T9 | S17 S25 | writer: require `Risk:` + verifier verdict with SHA in the task close, not a new verifier | — |
-| T10 | S18 S20 S24 | writer: ODD orchestrator session per item; unit slicing stays ODD's | — |
-| T11 | S19 S21 S23 | writer: night preamble replacing ODD step 3 with a Log decision; reversible/irreversible classifier | — |
+| T1 | S1 S2 S3 | writer: record model, atomic claim, transition function, tests | 2244967 |
+| T2 | S4 S5 S6 | writer: session launcher (tmux + TUI), mode verification, worktree per item | a2d16bf |
+| T3 | S7 S8 | writer: night preamble, decision ledger format | d5b4f0c |
+| T4 | S9 S10 | writer: watchdog, repair cap, inactivity, advance-on-block | 10d3898 |
+| T5 | S11 S12 S15 | writer: delivery (commit/push/PR), merge refusal, consent passthrough | 8eae86b, 41e139d |
+| T6 | S13 | writer: morning report renderer | 14c2787 |
+| T7 | S14 S22 | writer: inter-bot messaging through the orchestrator transport; assert no parallel ledger | a7bf19d |
+| T8 | S16 | writer: repository eligibility check (verification path exists and runs) | 0df24fc |
+| T9 | S17 S25 | writer: require `Risk:` + verifier verdict with SHA in the task close, not a new verifier | 3e724b4 |
+| T10 | S18 S20 S24 | writer: ODD orchestrator session per item; unit slicing stays ODD's | c7b6ac8 |
+| T11 | S19 S21 S23 | writer: night preamble replacing ODD step 3 with a Log decision; reversible/irreversible classifier | 200aef2 |
 
 ## Log
 
@@ -172,3 +172,15 @@ engineering write-ups, and the pstack skills repository) that changed this desig
 verification comes before autonomy; the writer never approves its own work; a repeated
 review finding becomes a build-breaking rule; autonomy applies only where the change is
 verifiable and reversible, and she states she has no answer for irreversible domains.
+
+L8. Tracking close. End-to-end plugin wiring commit: `fef00e8` (`lib/runner/`,
+`extension.mjs`, `extension.test.mjs`, `AGENTS.md`, `README.md`). Full test suite
+evidence: `node --test` -> 330 tests, 330 pass, 0 fail (no eslint config installed per
+AGENTS.md §0). Independent `gentle-ai-verify` verdicts for high-risk units: T1
+(`2244967`, `Risk: item 4` concurrency): PASS (48 unit tests + 25-way in-process and 5x5
+cross-process race probes). T5 (`8eae86b` -> `41e139d`, `Risk: item 2` security/guard
+boundary): initial BLOCKED on git push refspec bypass (`+HEAD:main`, `:main`), fixed in
+`41e139d`, re-verified PASS (40 unit tests + 28 adversarial probes). Delivery slice
+boundary recorded: branch `feature/work-queue` holds 15 work-unit commits from `main`
+(`3b47a0f`) through `fef00e8` (delivery: commit, push, PR #1; merge remains human
+decision per S12).
