@@ -1,34 +1,29 @@
-# lib/preamble — night objective preamble & decision ledger (T3: S7–S8, S22–S23)
+# lib/preamble — night objective preamble & decision ledger (T3: S7–S8, S19, S21, S22–S23)
 
-Two capabilities: the preamble text the runner prepends to each item's objective
-so the night session never asks the human and instead records retractable
-autonomous decisions, and the formatter/parser for those decision entries inside
-the ODD feature document's `## Log` section. No parallel ledger format (S22):
-decisions live only in `odd/tasks/<feature>.md`.
+Builds the preamble text prepended to each item's objective so the night session
+never asks the human (S7), records retractable autonomous decisions in the ODD
+feature document's `## Log` (S8/S23), and enforces the reversible vs irreversible
+classification (S21) and repeated-defect escalation rules (S19). No parallel
+ledger format (S22): decisions live only in `odd/tasks/<feature>.md`.
 
 ## Public API (`public.mjs`)
 
-- `buildNightPreamble({ itemId, repositoryPath, branchName, worktreePath, objective, featureDocPath, tokenBudget })` — deterministic preamble text; forbids `ask_user_choice`/`ask_user_question`, requires decisions to be recorded in the feature doc `## Log` and kept retractable via git commits on the item's branch/worktree, and preserves S15 (consent/maintenance/opaque-token → blocked) and S12 (no merge/deploy/release/close issues). Throws `InvalidPreambleInputError` on missing/empty `itemId`, `branchName` or `objective`.
-- `formatDecisionLogEntry(entry)` / `parseDecisionLogEntries(markdown)` — decision entry markdown format and parser for the `## Log` section. Required fields: `id`, `question`, `decision`, `rationale`, non-empty `alternativesConsidered`, `retractableVia`, `recordedAt` (ISO, defaults to now). Invalid entries throw `InvalidDecisionEntryError`.
-- `appendDecisionToFeatureDoc(markdown, entry)` — appends an entry under `## Log` without touching `## Specs`/`## Tasks`.
-- Named errors: `InvalidPreambleInputError`, `InvalidDecisionEntryError`.
+- `buildNightPreamble({ itemId, repositoryPath, branchName, worktreePath, objective, featureDocPath, tokenBudget })` — deterministic preamble text; forbids `ask_user_choice`/`ask_user_question`, requires decisions recorded in the feature doc `## Log`, keeps them retractable via git, and preserves S15/S12 (consent/maintenance/opaque-token → blocked; no merge/deploy/release/close issues).
+- `buildOddStep3Replacement({ featureDocPath, branchName, worktreePath })` — the S23 block: only ODD step 3 ("ask with the available compatible tool") is replaced by recording a retractable decision in the feature doc `## Log` with rationale and rejected alternatives; every other ODD rule stays in force unchanged. Integrated into `buildNightPreamble`.
+- `classifyActionReversibility(action)` — S21 classifier using frozen `REVERSIBLE_ACTIONS`/`IRREVERSIBLE_ACTIONS`; unknown actions fail closed as irreversible. Empty/non-string input throws `InvalidActionClassificationError`.
+- `evaluateRepeatedDefects(findings, { threshold = 3 })` — S19 detector: groups findings by normalized `signature`; when a signature appears ≥ `threshold` times it emits an escalation `{ signature, count, resolution: "structural-check", suggestedKind, forbidPromptProse: true, summary }`, otherwise it lands in `belowThreshold`. Non-array findings or `threshold < 2` throw `InvalidDefectInputError`.
+- `formatDecisionLogEntry(entry)` / `parseDecisionLogEntries(markdown)` / `appendDecisionToFeatureDoc(markdown, entry)` — decision entry markdown format/parser/appender for the `## Log` section.
+- Named errors: `InvalidPreambleInputError`, `InvalidDecisionEntryError`, `InvalidActionClassificationError`, `InvalidDefectInputError`.
 
 ## Invariants
 
-- `buildNightPreamble` is pure and deterministic: same input, identical text.
-- `parseDecisionLogEntries(formatDecisionLogEntry(e))` round-trips `e` exactly.
-- Entry field values are single-line strings; multi-line values are rejected so
-  the format stays trivially parseable.
-- `parseDecisionLogEntries` reads only the `## Log` section when present
-  (other Log prose is ignored); without a `## Log` heading it parses the whole
-  input so bare formatted entries round-trip.
-- `appendDecisionToFeatureDoc` is pure and only normalizes trailing blank lines
-  inside the `## Log` section itself.
+- `buildNightPreamble` and `buildOddStep3Replacement` are pure and deterministic.
+- Classification is fail-closed: anything not explicitly reversible stops for the human.
+- Escalation summary is deterministic; `suggestedKind` is derived from the finding `category` ("lint-rule" for style/format, "type" for typing, "test" for tests, else "script").
 
 ## Where to add something new
 
-New preamble rules go in the template of `build-night-preamble.mjs` plus a case
-in `build-night-preamble.test.mjs`. New entry fields go in
-`internal/validate-decision-entry.mjs`, `format-decision-log-entry.mjs` and
-`parse-decision-log-entries.mjs` together, with round-trip tests in each
-co-located `*.test.mjs`.
+New preamble rules go in `build-night-preamble.mjs`. New action tokens go in the
+frozen sets of `classify-action-reversibility.mjs`. New structural-kind mappings go
+in `evaluate-repeated-defects.mjs`. Each change gets a case in its co-located
+`*.test.mjs`.
