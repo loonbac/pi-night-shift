@@ -8,7 +8,9 @@ objective is ever delivered to the session.
 ## Public API (`public.mjs`)
 
 - `launchSession` (alias `launch`) — orchestrates: headless refusal → tmux
-  availability → worktree → `tmux new-session -d -s <name> -c <worktree> pi -c <worktree>`
+  availability → worktree → `tmux new-session -d -s <name> -c <worktree> pi ...piArgs`
+  (worktree cwd set by tmux `-c <worktree>`; `-c`/`--continue` is a boolean flag
+  in pi, never passed to it)
   → TUI readiness → `/gentle:mode super-yolo` + Enter → capture-pane verification
   → objective. On verification failure it kills the session, removes the
   worktree and throws `ModeVerificationError`; the objective is never sent unverified.
