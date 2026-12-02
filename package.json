@@ -1,0 +1,14 @@
+{
+  "name": "pi-night-shift",
+  "version": "0.1.0",
+  "description": "Unattended work queue for Gentle AI: one bot per repository, ODD in full-delegation, recorded and verified decisions, morning report.",
+  "keywords": ["pi-package", "gentle-ai", "odd", "agents"],
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": ["./extension.mjs"]
+  }
+}
