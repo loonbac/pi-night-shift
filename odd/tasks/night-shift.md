@@ -130,7 +130,7 @@ carrying the observed commit SHA, is reported as unverified rather than done.
 
 | ID | Specs | Route | Commit |
 | --- | --- | --- | --- |
-| T1 | S1 S2 S3 | writer: record model, atomic claim, transition function, tests | — |
+| T1 | S1 S2 S3 | writer: record model, atomic claim, transition function, tests | 9b1a830 |
 | T2 | S4 S5 S6 | writer: session launcher (tmux + TUI), mode verification, worktree per item | — |
 | T3 | S7 S8 | writer: night preamble, decision ledger format | — |
 | T4 | S9 S10 | writer: watchdog, repair cap, inactivity, advance-on-block | — |
