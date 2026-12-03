@@ -24,7 +24,8 @@ las alternativas descartadas. Todo lo demás de ODD queda intacto.
 ## Tools y comando de Pi (`extension.mjs`)
 
 Al cargarse como extensión ESM de Pi (cero dependencias de runtime y cero efectos al
-importar), `extension.mjs` registra el comando `/night-shift` y 8 tools:
+importar), `extension.mjs` registra los comandos `/night-shift` y `/nightmode`, y
+9 tools:
 
 | Tool | Propósito | Specs |
 | :--- | :--- | :--- |
@@ -36,6 +37,7 @@ importar), `extension.mjs` registra el comando `/night-shift` y 8 tools:
 | `night_shift_verify_close` | Evalúa la puerta de cierre: línea `Risk:` y veredicto independiente `gentle-ai-verify` con SHA | S17, S25 |
 | `night_shift_report` | Renderiza el reporte determinista de la mañana en Markdown | S13, S25 |
 | `night_shift_run` | Ejecuta una pasada nocturna acotada sobre `queueDir` y devuelve el reporte | S1–S25 |
+| `night_shift_nightmode` | Enciende/apaga el modo noche (ON/OFF) de `queueDir` (por defecto `~/.pi/agent/night-shift/queue`); ON arranca el runner salvo que ya haya un runner vivo, y al terminar el runner (drenaje, parada o error) el estado vuelve a `off` | S1–S5, S9 |
 
 ## Arquitectura modular
 
@@ -52,7 +54,8 @@ barrel `public.mjs`:
 - `lib/eligibility/` — detección y ejecución de la ruta de verificación del repositorio antes de admitir trabajo desatendido.
 - `lib/verification/` — parser de `Risk:` y validador de veredictos `gentle-ai-verify` con SHA de commit observado.
 - `lib/orchestration/` — plan de unidades verificables, briefs acotados con worktrees disjuntos y agregación de resultados probados.
-- `lib/runner/` — `runNightShift`, que compone los 10 módulos anteriores vía `public.mjs` en una pasada completa.
+- `lib/runner/` — `runNightShift`, que compone los 10 módulos anteriores vía `public.mjs` en una pasada completa, con un checkpoint `shouldContinue` opcional para detener nuevos claims.
+- `lib/nightmode/` — estado explícito ON/OFF (`nightmode.json`, escrito atómicamente), transiciones idempotentes y un registro en proceso de un runner activo por `queueDir`; checkpoint `shouldContinue` para que OFF deje de reclamar ítems. ON devuelve `alreadyActive` solo cuando el archivo está en `on` y existe un runner vivo; un archivo en `on` sin runner (cola drenada) reinicia el runner al pedir ON. Al terminar el runner, el estado vuelve a `off`.
 
 ## Verificación
 

@@ -14,6 +14,7 @@ const EXPECTED_TOOL_NAMES = [
   "night_shift_verify_close",
   "night_shift_report",
   "night_shift_run",
+  "night_shift_nightmode",
 ];
 
 function createFakePi({ withRegisterCommand = true } = {}) {
@@ -36,7 +37,7 @@ test("importing extension.mjs exports a register function with zero side effects
   assert.equal(typeof register, "function");
 });
 
-test("register(pi) registers all 8 tools with valid JSON Schema parameters and /night-shift command", () => {
+test("register(pi) registers all 9 tools with valid JSON Schema parameters and /night-shift command", () => {
   const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
   register(pi);
 
@@ -269,6 +270,171 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
     const helpOut = await commands.get("night-shift").handler("", {});
     assert.match(helpOut, /night_shift_run/);
   } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S1/S9: night_shift_nightmode schema requires action, allows optional queueDir/ownerSessionId, and restricts additionalProperties", () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_nightmode");
+  assert.ok(tool, "night_shift_nightmode must be registered");
+  assert.equal(tool.parameters.type, "object");
+  assert.deepEqual(tool.parameters.required, ["action"]);
+  assert.equal(tool.parameters.properties.action.type, "string");
+  assert.deepEqual(tool.parameters.properties.action.enum, ["on", "off"]);
+  assert.equal(tool.parameters.properties.queueDir.type, "string");
+  assert.equal(tool.parameters.properties.ownerSessionId.type, "string");
+  assert.equal(tool.parameters.additionalProperties, false);
+  assert.match(tool.description, /me voy a ir a dormir, continua en modo noche/);
+  assert.match(tool.description, /nightmode/);
+});
+
+test("S1/S9: night_shift_nightmode ON/OFF writes state and leaves it readable via the state file", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-nightmode-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    const on = await tool.execute(
+      "call-nightmode-on",
+      { action: "on", queueDir, ownerSessionId: "bot-a" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(on.isError, undefined);
+    assert.equal(on.details.mode, "on");
+    const stateFile = path.join(queueDir, "nightmode.json");
+    const parsed = JSON.parse(await fs.readFile(stateFile, "utf8"));
+    assert.equal(parsed.mode, "on");
+    assert.equal(parsed.ownerSessionId, "bot-a");
+
+    const off = await tool.execute(
+      "call-nightmode-off",
+      { action: "off", queueDir, ownerSessionId: "bot-a" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(off.isError, undefined);
+    assert.equal(off.details.mode, "off");
+    const parsedOff = JSON.parse(await fs.readFile(stateFile, "utf8"));
+    assert.equal(parsedOff.mode, "off");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S5: register(pi) leaves the default queue state untouched and starts nothing", async () => {
+  const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
+  const defaultQueueDir = path.join(os.homedir(), ".pi", "agent", "night-shift", "queue");
+  const statePath = path.join(defaultQueueDir, "nightmode.json");
+  let existedBefore = false;
+  try {
+    await fs.access(statePath);
+    existedBefore = true;
+  } catch {
+    existedBefore = false;
+  }
+  register(pi);
+  assert.equal(tools.size, EXPECTED_TOOL_NAMES.length);
+  assert.ok(commands.has("nightmode"), "nightmode command must be registered");
+  let existsAfter = false;
+  try {
+    await fs.access(statePath);
+    existsAfter = true;
+  } catch {
+    existsAfter = false;
+  }
+  assert.equal(existsAfter, existedBefore, "register must not create or alter the default night mode state");
+});
+
+test("S2: /nightmode command handler turns night mode ON and OFF with the default queueDir (env session)", async () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  assert.ok(cmd, "/nightmode command must be registered");
+  assert.equal(typeof cmd.handler, "function");
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-nightmode-"));
+  const prev = process.env.PI_SESSION_ID;
+  process.env.PI_SESSION_ID = "cmd-session-1";
+  try {
+    const queueDir = path.join(root, "queue");
+    const onOut = await cmd.handler(`on ${queueDir}`, {});
+    assert.match(onOut, /on/);
+    const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+    assert.equal(parsed.mode, "on");
+    assert.equal(parsed.ownerSessionId, "cmd-session-1");
+    const offOut = await cmd.handler(`off ${queueDir}`, {});
+    assert.match(offOut, /off/);
+    const parsedOff = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+    assert.equal(parsedOff.mode, "off");
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("F3: night_shift_nightmode without ownerSessionId and without env returns an error, writes nothing, and starts nothing", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-f3-"));
+  const prev = process.env.PI_SESSION_ID;
+  delete process.env.PI_SESSION_ID;
+  try {
+    const queueDir = path.join(root, "queue");
+    const res = await tool.execute("call-f3", { action: "on", queueDir }, undefined, undefined, {});
+    assert.equal(res.isError, true);
+    assert.match(res.details.message, /night mode needs an ownerSessionId/);
+    await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("F3: night_shift_nightmode uses PI_SESSION_ID env when ownerSessionId is omitted", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-f3-env-"));
+  const prev = process.env.PI_SESSION_ID;
+  process.env.PI_SESSION_ID = "env-session-42";
+  try {
+    const queueDir = path.join(root, "queue");
+    const res = await tool.execute("call-f3-env", { action: "on", queueDir }, undefined, undefined, {});
+    assert.equal(res.isError, undefined);
+    assert.equal(res.details.mode, "on");
+    const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+    assert.equal(parsed.ownerSessionId, "env-session-42");
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("F3: /nightmode command without ownerSessionId or env returns an error and starts nothing", async () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-f3-cmd-"));
+  const prev = process.env.PI_SESSION_ID;
+  delete process.env.PI_SESSION_ID;
+  try {
+    const queueDir = path.join(root, "queue");
+    const out = await cmd.handler(`on ${queueDir}`, {});
+    assert.match(out, /night mode needs an ownerSessionId/);
+    await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
     await fs.rm(root, { recursive: true, force: true });
   }
 });
