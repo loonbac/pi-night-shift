@@ -33,7 +33,7 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   | `lib/verification/` | Puerta de cierre de tarea (`Risk:` + veredicto `gentle-ai-verify` con SHA) (T9: S17, S25) | `parseRiskLine`, `validateVerifierVerdict`, `evaluateTaskClose`, `assertTaskCloseVerified` |
   | `lib/orchestration/` | Encuadre de sesión orquestadora ODD por unidades verificables y fan-out acotado (T10: S18, S20, S24) | `buildOddUnitPlan`, `frameWorkerBrief`, `validateFanOutBatch`, `aggregateWorkerResults` |
   | `lib/runner/` | Orquestación de punta a punta de una pasada nocturna componiendo módulos vía `public.mjs` (T1–T11: S1–S25), con checkpoint `shouldContinue` opcional que detiene nuevos claims | `runNightShift` (`run`) |
-  | `lib/nightmode/` | Estado explícito ON/OFF (`nightmode.json` atómico), transiciones idempotentes y registro en proceso de un runner activo por `queueDir`. ON devuelve `alreadyActive` solo con runner vivo; un archivo en `on` sin runner reinicia el runner, y al terminar el runner el estado vuelve a `off` (T1: S3–S5) | `readNightMode`, `setNightMode`, `writeNightMode`, `createNightModeCheckpoint` |
+  | `lib/nightmode/` | Estado explícito ON/OFF (`nightmode.json` atómico), lease entre procesos (`nightmode.runner.lock`, `wx`, pid vivo), checkpoint que lee el archivo antes de cada claim, y al terminar el runner el estado vuelve a `off` (T1: S3–S5) | `readNightMode`, `setNightMode`, `writeNightMode`, `createNightModeCheckpoint` |
   | `odd/tasks/` | Documentos de feature que ODD lee y la delegación exige | — |
 
 - **No editar a mano:** nada generado. `odd/tasks/*.md` los escribe el agente como parte

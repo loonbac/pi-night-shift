@@ -8,7 +8,7 @@ import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
 import { runNightShift } from "./lib/runner/public.mjs";
-import { setNightMode, createNightModeCheckpoint } from "./lib/nightmode/public.mjs";
+import { setNightMode, createNightModeCheckpoint, normalizeQueueDir } from "./lib/nightmode/public.mjs";
 
 const DEFAULT_FEATURE_DOC = "odd/tasks/night-shift.md";
 const DEFAULT_QUEUE_DIR = path.join(os.homedir(), ".pi", "agent", "night-shift", "queue");
@@ -422,7 +422,7 @@ export default function register(pi) {
         return fail(new Error("night mode needs an ownerSessionId"));
       }
       try {
-        const queueDir = params.queueDir ?? DEFAULT_QUEUE_DIR;
+        const queueDir = normalizeQueueDir(params.queueDir ?? DEFAULT_QUEUE_DIR);
         const result = await setNightMode({
           queueDir,
           action: params.action,
@@ -451,7 +451,7 @@ export default function register(pi) {
       async handler(args, _ctx) {
         const tokens = typeof args === "string" ? args.trim().split(/\s+/) : [];
         const action = tokens[0];
-        const queueDir = tokens[1] ?? DEFAULT_QUEUE_DIR;
+        const queueDir = normalizeQueueDir(tokens[1] ?? DEFAULT_QUEUE_DIR);
         const ownerSessionId = resolveOwnerSessionId(undefined);
         if (ownerSessionId === null) {
           return "night mode needs an ownerSessionId";
