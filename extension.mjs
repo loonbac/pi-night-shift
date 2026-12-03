@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { createRecord, listRecords, claimRecord, WORK_ITEM_STATES } from "./lib/queue/public.mjs";
 import { checkRepositoryEligibility } from "./lib/eligibility/public.mjs";
 import { assertOddNativeTopology } from "./lib/coordination/public.mjs";
@@ -6,8 +8,21 @@ import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
 import { runNightShift } from "./lib/runner/public.mjs";
+import { setNightMode, createNightModeCheckpoint } from "./lib/nightmode/public.mjs";
 
 const DEFAULT_FEATURE_DOC = "odd/tasks/night-shift.md";
+const DEFAULT_QUEUE_DIR = path.join(os.homedir(), ".pi", "agent", "night-shift", "queue");
+
+function resolveOwnerSessionId(ownerSessionId) {
+  if (typeof ownerSessionId === "string" && ownerSessionId.trim().length > 0) {
+    return ownerSessionId;
+  }
+  const env = process.env.PI_SESSION_ID;
+  if (typeof env === "string" && env.trim().length > 0) {
+    return env;
+  }
+  return null;
+}
 
 function ok(text, details) {
   return {
@@ -378,7 +393,84 @@ export default function register(pi) {
     },
   });
 
+  pi.registerTool({
+    name: "night_shift_nightmode",
+    label: "Night Shift: Night Mode",
+    description:
+      "Turn night mode ON or OFF for the unattended queue (S1-S5). The agent calls " +
+      "this only when the user states the intent to sleep or stop, e.g. \"me voy " +
+      "a ir a dormir, continua en modo noche\" (ON) or \"nightmode\" OFF. " +
+      "It must not be called on loose words without that intent.",
+    promptSnippet: "Set night mode on or off for the unattended night-shift queue.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["on", "off"],
+          description: "ON activates night mode; OFF deactivates it.",
+        },
+        queueDir: { type: "string", description: "Path to the queue directory (default: ~/.pi/agent/night-shift/queue)" },
+        ownerSessionId: { type: "string", description: "Session ID that activated night mode" },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params) {
+      const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId);
+      if (ownerSessionId === null) {
+        return fail(new Error("night mode needs an ownerSessionId"));
+      }
+      try {
+        const queueDir = params.queueDir ?? DEFAULT_QUEUE_DIR;
+        const result = await setNightMode({
+          queueDir,
+          action: params.action,
+          ownerSessionId,
+          startRunner: () =>
+            runNightShift({
+              queueDir,
+              ownerSessionId,
+              shouldContinue: createNightModeCheckpoint(queueDir),
+            }),
+        });
+        const text =
+          result.mode === "on"
+            ? "Night mode ON"
+            : "Night mode OFF";
+        return ok(text, result);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
   if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("nightmode", {
+      description: "Turn night mode on or off for the unattended queue (S2). Usage: /nightmode on|off [queueDir]",
+      async handler(args, _ctx) {
+        const tokens = typeof args === "string" ? args.trim().split(/\s+/) : [];
+        const action = tokens[0];
+        const queueDir = tokens[1] ?? DEFAULT_QUEUE_DIR;
+        const ownerSessionId = resolveOwnerSessionId(undefined);
+        if (ownerSessionId === null) {
+          return "night mode needs an ownerSessionId";
+        }
+        const result = await setNightMode({
+          queueDir,
+          action,
+          ownerSessionId,
+          startRunner: () =>
+            runNightShift({
+              queueDir,
+              ownerSessionId,
+              shouldContinue: createNightModeCheckpoint(queueDir),
+            }),
+        });
+        return `Night mode ${result.mode}`;
+      },
+    });
+
     pi.registerCommand("night-shift", {
       description: "Inspect pi-night-shift queue status or list available night-shift tools",
       async handler(args, ctx) {

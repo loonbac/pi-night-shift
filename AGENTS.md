@@ -21,7 +21,7 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
 
   | Ruta | Responsabilidad | API pública |
   | :--- | :--- | :--- |
-  | `extension.mjs` | Punto de entrada que Pi carga; registra las 8 tools y `/night-shift` | `register` (default) |
+  | `extension.mjs` | Punto de entrada que Pi carga; registra las 9 tools, `/night-shift` y `/nightmode` | `register` (default) |
   | `lib/queue/` | Registro de trabajo, claim atómico, transiciones tipadas (T1: S1–S3) | `createRecord`, `readRecord`, `listRecords`, `claimRecord` (`claim`), `transitionRecord` (`transition`), `advanceRecord` |
   | `lib/session/` | Sesión Pi TUI interactiva en `tmux`, worktree dedicado y verificación `super-yolo` (T2: S4–S6, S9) | `launchSession` (`launch`), `createWorktree`, `removeWorktree`, `verifySuperYoloMode` |
   | `lib/preamble/` | Preámbulo nocturno, decisiones en `## Log`, reversibilidad y defectos repetidos (T3/T11: S7–S8, S19, S21, S23) | `buildNightPreamble`, `buildOddStep3Replacement`, `formatDecisionLogEntry`, `parseDecisionLogEntries`, `appendDecisionToFeatureDoc`, `classifyActionReversibility`, `evaluateRepeatedDefects` |
@@ -32,7 +32,8 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   | `lib/eligibility/` | Comprobación de elegibilidad del repositorio (ruta ejecutable de verificación) (T8: S16) | `detectVerificationPath`, `checkRepositoryEligibility`, `assertRepositoryEligible` |
   | `lib/verification/` | Puerta de cierre de tarea (`Risk:` + veredicto `gentle-ai-verify` con SHA) (T9: S17, S25) | `parseRiskLine`, `validateVerifierVerdict`, `evaluateTaskClose`, `assertTaskCloseVerified` |
   | `lib/orchestration/` | Encuadre de sesión orquestadora ODD por unidades verificables y fan-out acotado (T10: S18, S20, S24) | `buildOddUnitPlan`, `frameWorkerBrief`, `validateFanOutBatch`, `aggregateWorkerResults` |
-  | `lib/runner/` | Orquestación de punta a punta de una pasada nocturna componiendo módulos vía `public.mjs` (T1–T11: S1–S25) | `runNightShift` (`run`) |
+  | `lib/runner/` | Orquestación de punta a punta de una pasada nocturna componiendo módulos vía `public.mjs` (T1–T11: S1–S25), con checkpoint `shouldContinue` opcional que detiene nuevos claims | `runNightShift` (`run`) |
+  | `lib/nightmode/` | Estado explícito ON/OFF (`nightmode.json` atómico), transiciones idempotentes y registro en proceso de un runner activo por `queueDir`. ON devuelve `alreadyActive` solo con runner vivo; un archivo en `on` sin runner reinicia el runner, y al terminar el runner el estado vuelve a `off` (T1: S3–S5) | `readNightMode`, `setNightMode`, `writeNightMode`, `createNightModeCheckpoint` |
   | `odd/tasks/` | Documentos de feature que ODD lee y la delegación exige | — |
 
 - **No editar a mano:** nada generado. `odd/tasks/*.md` los escribe el agente como parte

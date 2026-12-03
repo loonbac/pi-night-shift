@@ -13,6 +13,12 @@ independent verifier SHA proof (S17/S25), delivers commit+push+PR only
 
 - `runNightShift` (alias `run`) — executes one full queue pass and returns
   `{ runId, startedAt, finishedAt, items, report }`.
+- `shouldContinue` (optional) — a callback invoked before each item is claimed.
+  When it returns `false`, the remaining queued items stay `queued` and are not
+  reported as failed or blocked; the item already in progress finishes and is
+  reported. Defaults to always-true. The night-mode module supplies this
+  checkpoint; when the pass settles (drain, checkpoint stop, or rejection) the
+  night-mode state is persisted as `off`.
 
 ## Allowed imports and invariants
 
