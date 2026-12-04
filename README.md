@@ -24,8 +24,8 @@ las alternativas descartadas. Todo lo demás de ODD queda intacto.
 ## Tools y comando de Pi (`extension.mjs`)
 
 Al cargarse como extensión ESM de Pi (cero dependencias de runtime y cero efectos al
-importar), `extension.mjs` registra los comandos `/night-shift` y `/nightmode`, y
-9 tools:
+importar), `extension.mjs` registra el comando `/nightmode on|off [queueDir]` (con
+autocompletado de argumentos `on`/`off` en el menú), y 9 tools:
 
 | Tool | Propósito | Specs |
 | :--- | :--- | :--- |
