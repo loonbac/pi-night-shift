@@ -1,0 +1,27 @@
+{
+	"compilerOptions": {
+		"target": "ES2023",
+		"lib": [
+			"ES2023"
+		],
+		"module": "nodenext",
+		"moduleResolution": "nodenext",
+		"allowImportingTsExtensions": true,
+		"allowJs": true,
+		"noEmit": true,
+		"strict": true,
+		"exactOptionalPropertyTypes": true,
+		"skipLibCheck": true,
+		"types": [
+			"node"
+		],
+		"verbatimModuleSyntax": true
+	},
+	"include": [
+		"night-messaging-consent-night-mode-patch.ts",
+		"tests/**/*.ts"
+	],
+	"exclude": [
+		"tests/fixtures/**"
+	]
+}

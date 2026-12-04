@@ -1,0 +1,11 @@
+{
+	"version": "5.1.0",
+	"note": "Pristine digests of the gentle-pi 5.1.0 bytes this module's anchors are written against. lib/session-messaging-grants.ts is the untouched 5.1.0 build (no other module of this repo patches it; extensions/gentle-agents.ts, the caller, belongs to peer-messaging/ and is deliberately NOT a target). md5 identifies the bytes the patch reads; sha256 is what the tests verify at run time against the resolved pristine source. md5Patched is the exact md5 of the bytes this version writes, produced by the patch itself and pinned here so a drift in any anchor or replacement is a test failure, not a silent change.",
+	"files": {
+		"lib/session-messaging-grants.ts": {
+			"md5": "5eebff86ca098a5cd891036cddebac20",
+			"sha256": "7efba0968a787f7c998003bbcecbd8a46dc9101eea9e9fe8ed5f1cf3a7a0f154",
+			"md5Patched": "75c35f7cd7721161499cb21eb2b72782"
+		}
+	}
+}
