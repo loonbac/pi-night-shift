@@ -21,7 +21,7 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
 
   | Ruta | Responsabilidad | API pública |
   | :--- | :--- | :--- |
-  | `extension.mjs` | Punto de entrada que Pi carga; registra las 9 tools, `/night-shift` y `/nightmode` | `register` (default) |
+  | `extension.mjs` | Punto de entrada que Pi carga; registra las 9 tools y `/nightmode` | `register` (default) |
   | `lib/queue/` | Registro de trabajo, claim atómico, transiciones tipadas (T1: S1–S3) | `createRecord`, `readRecord`, `listRecords`, `claimRecord` (`claim`), `transitionRecord` (`transition`), `advanceRecord` |
   | `lib/session/` | Sesión Pi TUI interactiva en `tmux`, worktree dedicado y verificación `super-yolo` (T2: S4–S6, S9) | `launchSession` (`launch`), `createWorktree`, `removeWorktree`, `verifySuperYoloMode` |
   | `lib/preamble/` | Preámbulo nocturno, decisiones en `## Log`, reversibilidad y defectos repetidos (T3/T11: S7–S8, S19, S21, S23) | `buildNightPreamble`, `buildOddStep3Replacement`, `formatDecisionLogEntry`, `parseDecisionLogEntries`, `appendDecisionToFeatureDoc`, `classifyActionReversibility`, `evaluateRepeatedDefects` |

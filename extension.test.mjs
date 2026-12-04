@@ -37,7 +37,7 @@ test("importing extension.mjs exports a register function with zero side effects
   assert.equal(typeof register, "function");
 });
 
-test("register(pi) registers all 9 tools with valid JSON Schema parameters and /night-shift command", () => {
+test("register(pi) registers all 9 tools with valid JSON Schema parameters and exactly the /nightmode command", () => {
   const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
   register(pi);
 
@@ -57,11 +57,31 @@ test("register(pi) registers all 9 tools with valid JSON Schema parameters and /
     assert.ok(Array.isArray(tool.parameters?.required));
   }
 
-  assert.ok(commands.has("night-shift"));
-  const cmd = commands.get("night-shift");
+  assert.deepEqual([...commands.keys()].sort(), ["nightmode"]);
+  const cmd = commands.get("nightmode");
   assert.equal(typeof cmd.description, "string");
   assert.ok(cmd.description.length > 0);
   assert.equal(typeof cmd.handler, "function");
+  assert.equal(typeof cmd.getArgumentCompletions, "function");
+});
+
+test("S2: /nightmode getArgumentCompletions advertises on|off in the argument menu", () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  const complete = (prefix) => cmd.getArgumentCompletions(prefix);
+
+  assert.deepEqual(complete(""), [
+    { value: "on", label: "on" },
+    { value: "off", label: "off" },
+  ]);
+  assert.deepEqual(complete("o"), [
+    { value: "on", label: "on" },
+    { value: "off", label: "off" },
+  ]);
+  assert.deepEqual(complete("on"), [{ value: "on", label: "on" }]);
+  assert.deepEqual(complete("of"), [{ value: "off", label: "off" }]);
+  assert.equal(complete("x"), null);
 });
 
 test("register(pi) succeeds when pi.registerCommand is absent", () => {
@@ -86,7 +106,7 @@ test("night_shift_run schema exposes optional piArgs as an array of strings", ()
   assert.equal(tool.parameters.additionalProperties, false);
 });
 
-test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close, report, run, and /night-shift", async () => {
+test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close, report, and run", async () => {
   const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
   register(pi);
 
@@ -258,17 +278,6 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
     });
     assert.equal(badPiArgsRes.isError, true);
     assert.equal(badPiArgsRes.details.error, "TypeError");
-
-    // 9. /night-shift command handler (with queueDir and without args)
-    const notifications = [];
-    const cmdOut = await commands.get("night-shift").handler(queueDir, {
-      ui: { notify: (msg, level) => notifications.push({ msg, level }) },
-    });
-    assert.match(cmdOut, /1 item\(s\)/);
-    assert.equal(notifications.length, 1);
-
-    const helpOut = await commands.get("night-shift").handler("", {});
-    assert.match(helpOut, /night_shift_run/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

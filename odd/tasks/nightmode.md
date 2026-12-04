@@ -90,3 +90,5 @@ L4. Evidence, live run (Pi with `pi -ne --extension pi-agy-acp --extension exten
   and a real GitHub remote with PR creation.
 
 L5. Tracking close: all three tasks are done. Ready for review. Merge stays a human decision.
+
+L6. User's words: "no tiene sentido 2 comandos, solo debe haber el comando nightmode y 2 argumentos on y off" and "yo escribo en pi nightmode y no sale en el menu de contexto de ayuda on y off". Decision (T3, S2; S1 unchanged): `extension.mjs` now registers exactly one slash command, `/nightmode on|off [queueDir]`, and advertises the two arguments through the command's `getArgumentCompletions` (prefix `""`/`"o"` -> `on`,`off`; `"on"` -> `on`; `"of"` -> `off`; no match -> `null`); the `pi.registerCommand("night-shift", ...)` block is removed. The `night_shift_nightmode` agent tool is unchanged.

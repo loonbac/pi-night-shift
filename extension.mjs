@@ -448,6 +448,13 @@ export default function register(pi) {
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("nightmode", {
       description: "Turn night mode on or off for the unattended queue (S2). Usage: /nightmode on|off [queueDir]",
+      getArgumentCompletions(prefix) {
+        const actions = ["on", "off"];
+        const items = actions
+          .filter((action) => action.startsWith(prefix))
+          .map((action) => ({ value: action, label: action }));
+        return items.length > 0 ? items : null;
+      },
       async handler(args, _ctx) {
         const tokens = typeof args === "string" ? args.trim().split(/\s+/) : [];
         const action = tokens[0];
@@ -468,22 +475,6 @@ export default function register(pi) {
             }),
         });
         return `Night mode ${result.mode}`;
-      },
-    });
-
-    pi.registerCommand("night-shift", {
-      description: "Inspect pi-night-shift queue status or list available night-shift tools",
-      async handler(args, ctx) {
-        const queueDir = typeof args === "string" && args.trim().length > 0 ? args.trim() : null;
-        const message = queueDir
-          ? `pi-night-shift: ${(await listRecords({ queueDir })).length} item(s) in ${queueDir}`
-          : "pi-night-shift tools: night_shift_enqueue, night_shift_list, night_shift_claim, " +
-            "night_shift_check_eligibility, night_shift_plan_item, night_shift_verify_close, " +
-            "night_shift_report, night_shift_run";
-        if (typeof ctx?.ui?.notify === "function") {
-          ctx.ui.notify(message, "info");
-        }
-        return message;
       },
     });
   }
