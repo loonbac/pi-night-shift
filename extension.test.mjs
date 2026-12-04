@@ -23,9 +23,13 @@ const EXPECTED_TOOL_NAMES = [
 function createFakePi({ withRegisterCommand = true } = {}) {
   const tools = new Map();
   const commands = new Map();
+  const sentMessages = [];
   const pi = {
     registerTool(def) {
       tools.set(def.name, def);
+    },
+    async sendMessage(message, options) {
+      sentMessages.push([message, options]);
     },
   };
   if (withRegisterCommand) {
@@ -33,7 +37,7 @@ function createFakePi({ withRegisterCommand = true } = {}) {
       commands.set(name, def);
     };
   }
-  return { pi, tools, commands };
+  return { pi, tools, commands, sentMessages };
 }
 
 test("importing extension.mjs exports a register function with zero side effects", () => {
@@ -297,7 +301,19 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
   }
 });
 
-test("night_shift_next and night_shift_finish call onUpdate with non-empty text", async () => {
+function assertUpdateShape(update, resultDetails) {
+  assert.equal(typeof update, "object", "onUpdate must receive a single object argument");
+  assert.ok(Array.isArray(update.content), "update must carry a content array");
+  assert.ok(update.content.length >= 1, "update must carry at least one content block");
+  assert.equal(update.content[0].type, "text", "first content block must be text");
+  assert.ok(
+    typeof update.content[0].text === "string" && update.content[0].text.length > 0,
+    "first content block must have non-empty text"
+  );
+  assert.equal(typeof update.details, typeof resultDetails, "update details must have the same type as the result details");
+}
+
+test("night_shift_next and night_shift_finish call onUpdate with the real object shape", async () => {
   const { pi, tools } = createFakePi({ withRegisterCommand: true });
   register(pi);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-onupdate-"));
@@ -323,11 +339,13 @@ test("night_shift_next and night_shift_finish call onUpdate with non-empty text"
       "call-onupdate-n",
       { queueDir, ownerSessionId: "sess-U" },
       undefined,
-      (text) => nextUpdates.push(text)
+      (update) => nextUpdates.push(update)
     );
     assert.equal(nextRes.isError, undefined);
     assert.ok(nextUpdates.length >= 1, "night_shift_next must call onUpdate");
-    assert.ok(nextUpdates.every((t) => typeof t === "string" && t.length > 0));
+    for (const update of nextUpdates) {
+      assertUpdateShape(update, nextRes.details);
+    }
 
     await advanceRecord({ queueDir, id: "item-u", event: "START" });
     const finishUpdates = [];
@@ -335,11 +353,138 @@ test("night_shift_next and night_shift_finish call onUpdate with non-empty text"
       "call-onupdate-f",
       { queueDir, id: "item-u", outcome: "completed", commitSha: "deadbeef" },
       undefined,
-      (text) => finishUpdates.push(text)
+      (update) => finishUpdates.push(update)
     );
     assert.equal(finishRes.isError, undefined);
     assert.ok(finishUpdates.length >= 1, "night_shift_finish must call onUpdate");
-    assert.ok(finishUpdates.every((t) => typeof t === "string" && t.length > 0));
+    for (const update of finishUpdates) {
+      assertUpdateShape(update, finishRes.details);
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+async function setupFinishScenario() {
+  const { pi, tools, sentMessages } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-fwd-"));
+  const queueDir = path.join(root, "queue");
+  await fs.mkdir(queueDir, { recursive: true });
+  return { pi, tools, sentMessages, root, queueDir };
+}
+
+function assertSteerMessageShape(sent) {
+  assert.ok(Array.isArray(sent), "sendMessage must be called with two arguments (message, options)");
+  assert.equal(sent.length, 2, "sendMessage must take exactly two arguments");
+  const [message, options] = sent;
+  assert.equal(message.customType, "night-shift-loop");
+  assert.equal(typeof message.content, "string");
+  assert.ok(message.content.length > 0);
+  assert.equal(message.display, true);
+  assert.equal(typeof message.details, "object");
+  assert.equal(options.deliverAs, "steer");
+  assert.equal(options.triggerTurn, true);
+  assert.equal(typeof message.text, "undefined", "the first argument has no text key");
+}
+
+test("S2: night_shift_finish sends a two-argument steer message naming night_shift_next for a non-terminal outcome", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S2", updatedAt: new Date().toISOString() });
+    await tools.get("night_shift_enqueue").execute(
+      "call-fwd-e",
+      { queueDir, id: "item-s2", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    await tools.get("night_shift_next").execute(
+      "call-fwd-n",
+      { queueDir, ownerSessionId: "sess-S2" },
+      undefined,
+      undefined,
+      {}
+    );
+
+    const finishRes = await tools.get("night_shift_finish").execute(
+      "call-fwd-f",
+      { queueDir, id: "item-s2", outcome: "blocked", reason: "needs-human-input" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(finishRes.isError, undefined);
+    assert.equal(sentMessages.length, 1, "exactly one steer message must be sent");
+    assertSteerMessageShape(sentMessages[0]);
+    assert.match(sentMessages[0][0].content, /night_shift_next/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: night_shift_finish sends no steer message when the outcome is completed (terminal)", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S3", updatedAt: new Date().toISOString() });
+    await tools.get("night_shift_enqueue").execute(
+      "call-fwd-e2",
+      { queueDir, id: "item-s3", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    await tools.get("night_shift_next").execute(
+      "call-fwd-n2",
+      { queueDir, ownerSessionId: "sess-S3" },
+      undefined,
+      undefined,
+      {}
+    );
+    await advanceRecord({ queueDir, id: "item-s3", event: "START" });
+
+    const finishRes = await tools.get("night_shift_finish").execute(
+      "call-fwd-f2",
+      { queueDir, id: "item-s3", outcome: "completed", commitSha: "abc456" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(finishRes.isError, undefined);
+    assert.equal(sentMessages.length, 0, "no steer message for a completed (terminal) outcome");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: night_shift_finish sends no steer message when night mode is off", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await writeNightMode({ queueDir, mode: "off", ownerSessionId: "sess-S3off", updatedAt: new Date().toISOString() });
+    await tools.get("night_shift_enqueue").execute(
+      "call-fwd-e3",
+      { queueDir, id: "item-s3off", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    await tools.get("night_shift_claim").execute(
+      "call-fwd-c3",
+      { queueDir, id: "item-s3off", ownerSessionId: "sess-S3off" },
+      undefined,
+      undefined,
+      {}
+    );
+
+    const finishRes = await tools.get("night_shift_finish").execute(
+      "call-fwd-f3",
+      { queueDir, id: "item-s3off", outcome: "blocked", reason: "needs-human-input" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(finishRes.isError, undefined);
+    assert.equal(sentMessages.length, 0, "no steer message when night mode is off");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

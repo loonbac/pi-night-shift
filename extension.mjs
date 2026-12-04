@@ -8,7 +8,7 @@ import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
 import { claimNextNightItem, finishNightItem } from "./lib/pump/public.mjs";
-import { setNightMode, normalizeQueueDir } from "./lib/nightmode/public.mjs";
+import { setNightMode, normalizeQueueDir, readNightMode } from "./lib/nightmode/public.mjs";
 
 // Outcomes finishNightItem records, derived from the queue's state vocabulary so
 // the schema and the pump agree without retyping the strings here. completed maps
@@ -357,6 +357,7 @@ export default function register(pi) {
     label: "Night Shift: Next Item",
     description: "Claim the next queued night work item for this session (S5). Returns the item brief, or item null plus a stable reason when nothing is available.",
     promptSnippet: "Claim the next queued night work item for this session.",
+    promptGuidelines: ["Use night_shift_next to claim the next queued night work item for this session."],
     parameters: {
       type: "object",
       properties: {
@@ -368,7 +369,10 @@ export default function register(pi) {
     },
     async execute(_toolCallId, params, _signal, onUpdate) {
       if (typeof onUpdate === "function") {
-        onUpdate("Claiming the next night item…");
+        onUpdate({
+          content: [{ type: "text", text: "Claiming the next night item…" }],
+          details: {},
+        });
       }
       const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId);
       if (ownerSessionId === null) {
@@ -394,6 +398,7 @@ export default function register(pi) {
     label: "Night Shift: Finish Item",
     description: "Record the outcome of a night work item and advance the queue (S5).",
     promptSnippet: "Record an item's outcome and advance the queue.",
+    promptGuidelines: ["Use night_shift_finish to record an item's outcome and advance the queue."],
     parameters: {
       type: "object",
       properties: {
@@ -418,7 +423,10 @@ export default function register(pi) {
     },
     async execute(_toolCallId, params, _signal, onUpdate) {
       if (typeof onUpdate === "function") {
-        onUpdate("Recording the night item outcome…");
+        onUpdate({
+          content: [{ type: "text", text: "Recording the night item outcome…" }],
+          details: {},
+        });
       }
       try {
         const record = await finishNightItem({
@@ -430,7 +438,33 @@ export default function register(pi) {
           ...(params.decisions !== undefined ? { decisions: params.decisions } : {}),
           ...(params.ownerSessionId !== undefined ? { ownerSessionId: params.ownerSessionId } : {}),
         });
-        return ok(`Recorded ${params.id} as ${params.outcome}`, { record });
+        const result = ok(`Recorded ${params.id} as ${params.outcome}`, { record });
+        // S2: keep the unattended loop moving by steering the session to the next
+        // item. Fired exactly once per successful finish: this call sits after the
+        // finish and before the return, and the terminal guard below is the only
+        // place a message is emitted, so a single finish can never send twice.
+        if (typeof pi.sendMessage === "function") {
+          // S3: a completed outcome is terminal for that item; draining the whole
+          // queue is reported by the next night_shift_next call. Night-mode OFF
+          // also suppresses the steer.
+          const terminal = params.outcome === "completed";
+          const mode = await readNightMode({ queueDir: params.queueDir });
+          if (!terminal && mode.mode === "on") {
+            await pi.sendMessage(
+              {
+                customType: "night-shift-loop",
+                content: "Use night_shift_next to claim the next queued night item.",
+                display: true,
+                details: {},
+              },
+              {
+                deliverAs: "steer",
+                triggerTurn: true,
+              }
+            );
+          }
+        }
+        return result;
       } catch (err) {
         return fail(err);
       }
