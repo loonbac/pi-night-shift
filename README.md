@@ -15,10 +15,21 @@ las alternativas descartadas. Todo lo demás de ODD queda intacto.
 - No reimplementa la orquestación de Gentle AI. El coordinador es el orquestador ODD, el
   registro de tareas es `odd/tasks/<feature>.md`, y la delegación pasa por `subagent_run`
   con los roles `gentle-ai-worker` y `gentle-ai-verify` (S22/S24).
-- No mergea, no despliega, no publica, no cierra issues y no borra datos. Entrega solo
-  commit, push en rama dedicada y PR; todo lo irreversible queda para el humano (S11/S12/S21).
+- No mergea, no despliega, no publica paquetes y no cierra issues. Entrega solo commit,
+  push en rama dedicada y PR; todo lo irreversible queda para el humano (S11/S12/S21).
+  Esto se comprueba en código, no en el prompt: la extensión se suscribe a `tool_call` y
+  bloquea las invocaciones de `bash` cuyo comando el matcher de `lib/delivery/` reconoce
+  como merge (`git merge`, `gh pr merge`), release (`gh release`), publicación de paquete
+  (`npm publish`), cierre de issue (`gh issue close`), borrado de rama (`git push --delete`),
+  deploy o force-push, y el push directo a `main`/`master`.
+- **Límite del guardia:** juzga una sola línea de comando de la tool `bash`. Una forma
+  compuesta o envuelta (`cd x && git merge y`, `sh -c "gh pr merge 42"`), un alias, otro
+  empaquetador (`cargo publish`) o cualquier otra tool no se bloquean, y el término
+  `deploy` se busca en toda la línea, así que un `echo deploy` también se rechaza. Borrar
+  datos no lo cubre ningún guardia.
 - No auto-responde consentimiento de proveedor, autorización de mantenimiento ni tokens
-  opacos (S15).
+  opacos (S15). Eso no pasa por `tool_call`: `inspectHumanGate` y `assertNoAutoConsent`
+  existen en `lib/delivery/` pero todavía no tienen llamador en el camino nocturno.
 
 ## El bucle nocturno
 
@@ -34,7 +45,10 @@ el modo activo, la sesión recorre la cola con pasos explícitos:
 `night_shift_report` construye el reporte determinista de la mañana a partir de los
 resultados que `night_shift_finish` dejó grabados, así que existe aunque la sesión se cierre
 y se vuelva a abrir. La entrega queda acotada por `lib/delivery/`: commit, push no-force y
-PR sí; merge, deploy, release y force-push permanecen bloqueados.
+PR sí, y el guardia de `tool_call` rechaza con `{ block: true, reason }` los comandos de
+merge, release, `npm publish`, cierre de issue, borrado de rama, deploy y force-push,
+además del push directo a `main`/`master`. Un comando que el matcher no parsea pasa sin
+bloquear: la garantía es exactamente la lista de arriba, no «nada irreversible» en general.
 
 ## Tools y comando de Pi (`extension.mjs`)
 

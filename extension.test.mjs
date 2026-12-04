@@ -24,6 +24,7 @@ function createFakePi({ withRegisterCommand = true } = {}) {
   const tools = new Map();
   const commands = new Map();
   const sentMessages = [];
+  const handlers = new Map();
   const pi = {
     registerTool(def) {
       tools.set(def.name, def);
@@ -31,13 +32,24 @@ function createFakePi({ withRegisterCommand = true } = {}) {
     async sendMessage(message, options) {
       sentMessages.push([message, options]);
     },
+    on(eventName, handler) {
+      const list = handlers.get(eventName) ?? [];
+      list.push(handler);
+      handlers.set(eventName, list);
+      return () => {
+        handlers.set(
+          eventName,
+          (handlers.get(eventName) ?? []).filter((h) => h !== handler)
+        );
+      };
+    },
   };
   if (withRegisterCommand) {
     pi.registerCommand = (name, def) => {
       commands.set(name, def);
     };
   }
-  return { pi, tools, commands, sentMessages };
+  return { pi, tools, commands, sentMessages, handlers };
 }
 
 test("importing extension.mjs exports a register function with zero side effects", () => {
@@ -300,6 +312,121 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+// --- S6: delivery guards connected through pi.on("tool_call") -----------------
+// Contract (extensions.md:971-1010, dist/core/extensions/types.d.ts:1117): the
+// handler receives (event, ctx), reads event.input.command for the bash tool, and
+// returns { block: true, reason?: string } to block or nothing at all to let the
+// call run untouched.
+
+function callToolCallEvent(fake, toolName, input) {
+  const handler = (fake.handlers.get("tool_call") ?? [])[0];
+  assert.equal(typeof handler, "function", 'register(pi) must subscribe one handler with pi.on("tool_call", ...)');
+  const event = { type: "tool_call", toolName, toolCallId: "call-guard", input };
+  return { event, result: handler(event, {}) };
+}
+
+function runBashGuard(fake, command) {
+  const { event, result } = callToolCallEvent(fake, "bash", { command });
+  return { event, result };
+}
+
+test('S6: register(pi) subscribes to the "tool_call" event', () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const list = fake.handlers.get("tool_call") ?? [];
+  assert.equal(list.length, 1, 'exactly one "tool_call" handler must be registered');
+  assert.equal(typeof list[0], "function");
+});
+
+test("S6: a forbidden delivery command blocks with { block: true, reason } naming the action and lib/delivery", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const cases = [
+    ["git merge origin/master", "merge"],
+    ["gh pr merge 42 --merge", "merge"],
+    ["gh release create v1.0.0", "release"],
+    ["npm publish --access public", "publish"],
+    ["git push --force origin night/item-1", "force-push"],
+    ["git push -u origin master", "push-default-branch"],
+    ["gh issue close 12", "close-issue"],
+    ["git push --delete origin feat", "delete-branch"],
+    ["./deploy.sh", "deploy"],
+  ];
+  for (const [command, action] of cases) {
+    const { result, event } = await runBashGuard(fake, command);
+    assert.notEqual(result, undefined, `${command} must be blocked`);
+    assert.deepEqual(
+      Object.keys(result).sort(),
+      ["block", "reason"],
+      `${command} must return exactly the documented { block, reason } shape`
+    );
+    assert.equal(result.block, true, `${command} must set block: true`);
+    assert.equal(typeof result.reason, "string", `${command} must carry a reason`);
+    assert.ok(
+      result.reason.includes(JSON.stringify(action)),
+      `reason for ${command} must name the matched action ${action}, got: ${result.reason}`
+    );
+    assert.ok(
+      result.reason.includes("lib/delivery"),
+      `reason for ${command} must name the enforcing module, got: ${result.reason}`
+    );
+    assert.notEqual(result.reason.trim().toLowerCase(), "not allowed", `${command} must not be a bare refusal`);
+    assert.equal(event.input.command, command, "the guard must not rewrite event.input");
+  }
+});
+
+test("S6: permitted delivery commands pass through untouched (no block, input not mutated)", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const commands = [
+    'git commit -m "fix: keep the guard honest"',
+    "git commit -m msg",
+    "git push -u origin night/item-1",
+    "git push origin night/item-1",
+    "gh pr create --base master --head night/item-1 --title t --body b",
+  ];
+  for (const command of commands) {
+    const { result, event } = await runBashGuard(fake, command);
+    assert.equal(result, undefined, `${command} must not block`);
+    assert.deepEqual(event.input, { command }, `${command} must pass through with event.input untouched`);
+  }
+});
+
+test("S6: an empty, missing or unparsed command does not block and does not throw", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const bashInputs = ["", "   ", "ls -la", "node --test", symbolCommand()];
+  for (const input of bashInputs) {
+    const { result } = callToolCallEvent(fake, "bash", input);
+    assert.equal(result, undefined, `unparsed bash input must not block: ${describeInput(input)}`);
+  }
+  // Known limitation, pinned so the README cannot claim more than this: the matcher
+  // parses a single command line, so a chained or wrapped form is not detected.
+  for (const command of ["cd /tmp && git merge origin/master", 'sh -c "gh pr merge 42"']) {
+    const { result } = await runBashGuard(fake, command);
+    assert.equal(result, undefined, `unparsed compound command is not enforced by the guard: ${command}`);
+  }
+  // Non-bash tools and events without input must not reach the matcher or throw.
+  for (const [toolName, input] of [
+    ["read", { path: "/tmp/x" }],
+    ["write", { path: "/tmp/x", content: "git merge main" }],
+    [undefined, undefined],
+  ]) {
+    const { result } = callToolCallEvent(fake, toolName, input);
+    assert.equal(result, undefined, `non-bash tool call must not block: ${String(toolName)}`);
+  }
+});
+
+function symbolCommand() {
+  // A non-string command exercises the defensive path of the matcher: it must pass,
+  // never throw out of the tool_call handler.
+  return { toString: () => "git merge origin/master" };
+}
+
+function describeInput(input) {
+  return typeof input === "string" ? JSON.stringify(input) : Object.prototype.toString.call(input);
+}
 
 function assertUpdateShape(update, resultDetails) {
   assert.equal(typeof update, "object", "onUpdate must receive a single object argument");

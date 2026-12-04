@@ -9,6 +9,7 @@ import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
 import { claimNextNightItem, finishNightItem } from "./lib/pump/public.mjs";
 import { setNightMode, normalizeQueueDir, readNightMode } from "./lib/nightmode/public.mjs";
+import { guardBashDeliveryCommand } from "./lib/delivery/public.mjs";
 
 // Outcomes finishNightItem records, derived from the queue's state vocabulary so
 // the schema and the pump agree without retyping the strings here. completed maps
@@ -515,6 +516,16 @@ export default function register(pi) {
         return fail(err);
       }
     },
+  });
+
+  // S6/S12: the delivery guards run on every bash tool call, not only inside
+  // deliverWorkUnit. The handler judges and never rewrites: it returns the
+  // documented { block: true, reason } (extensions.md:971-1010) or nothing at all.
+  pi.on("tool_call", (event) => {
+    if (event?.toolName !== "bash") {
+      return undefined;
+    }
+    return guardBashDeliveryCommand(event.input?.command);
   });
 
   if (typeof pi.registerCommand === "function") {
