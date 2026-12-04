@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import register from "./extension.mjs";
 import { writeNightMode } from "./lib/nightmode/public.mjs";
+import { buildAutonomousOddPrompt } from "./lib/preamble/public.mjs";
 import { advanceRecord } from "./lib/queue/public.mjs";
 
 const EXPECTED_TOOL_NAMES = [
@@ -1329,6 +1330,80 @@ test("S5: a small night_shift_list / night_shift_report is not truncated and wri
     assert.ok(!report.content[0].text.includes("[Output truncated"));
     assert.equal(report.details.fullOutputPath, undefined);
   } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start appends the autonomous prompt as a string when night mode is on", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-on-"));
+  const prevChild = process.env.GENTLE_PI_AGENTS_CHILD;
+  delete process.env.GENTLE_PI_AGENTS_CHILD;
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s3-on", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handlers.get("before_agent_start")[0](event);
+    assert.equal(typeof event.systemPromptOptions.appendSystemPrompt, "string");
+    assert.ok(event.systemPromptOptions.appendSystemPrompt.includes(buildAutonomousOddPrompt().replace(/^\n+/, "")));
+  } finally {
+    if (prevChild !== undefined) process.env.GENTLE_PI_AGENTS_CHILD = prevChild;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start is idempotent: the prompt appears exactly once after two calls", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-idem-"));
+  const prevChild = process.env.GENTLE_PI_AGENTS_CHILD;
+  delete process.env.GENTLE_PI_AGENTS_CHILD;
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s3-idem", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    const handler = handlers.get("before_agent_start")[0];
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handler(event);
+    await handler(event);
+    const block = buildAutonomousOddPrompt().replace(/^\n+/, "");
+    assert.equal(event.systemPromptOptions.appendSystemPrompt.split(block).length - 1, 1);
+  } finally {
+    if (prevChild !== undefined) process.env.GENTLE_PI_AGENTS_CHILD = prevChild;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start leaves the prompt untouched when night mode is off", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-off-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "off", ownerSessionId: "sess-s3-off", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handlers.get("before_agent_start")[0](event);
+    assert.equal(event.systemPromptOptions.appendSystemPrompt, "");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start is skipped in a child agent (GENTLE_PI_AGENTS_CHILD=1)", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-child-"));
+  const prev = process.env.GENTLE_PI_AGENTS_CHILD;
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s3-child", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    process.env.GENTLE_PI_AGENTS_CHILD = "1";
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handlers.get("before_agent_start")[0](event);
+    assert.equal(event.systemPromptOptions.appendSystemPrompt, "");
+  } finally {
+    if (prev === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
+    else process.env.GENTLE_PI_AGENTS_CHILD = prev;
     await fs.rm(root, { recursive: true, force: true });
   }
 });

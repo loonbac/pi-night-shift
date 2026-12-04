@@ -3,7 +3,7 @@ import path from "node:path";
 import { createRecord, listRecords, claimRecord, WORK_ITEM_STATES } from "./lib/queue/public.mjs";
 import { checkRepositoryEligibility } from "./lib/eligibility/public.mjs";
 import { assertOddNativeTopology } from "./lib/coordination/public.mjs";
-import { buildNightPreamble } from "./lib/preamble/public.mjs";
+import { buildNightPreamble, buildAutonomousOddPrompt } from "./lib/preamble/public.mjs";
 import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
@@ -202,7 +202,8 @@ function formatQueueList(items) {
 
 // Pi ESM extension entrypoint. Importing this module has zero side effects:
 // no timers, no spawns, no I/O until a registered tool or command is called.
-export default function register(pi) {
+export default function register(pi, options = {}) {
+  const autonomousQueueDir = options.queueDir ?? DEFAULT_QUEUE_DIR;
   pi.registerTool({
     name: "night_shift_enqueue",
     label: "Night Shift: Enqueue",
@@ -696,6 +697,23 @@ export default function register(pi) {
       return undefined;
     }
     return guardBashDeliveryCommand(event.input?.command);
+  });
+
+  // S3: autonomous ODD by default. When night mode is on (the default when
+  // nightmode.json is missing), primary sessions get the autonomous Step 3 rule
+  // appended to appendSystemPrompt (a string). Idempotent; children are skipped.
+  pi.on("before_agent_start", async (event) => {
+    if (process.env.GENTLE_PI_AGENTS_CHILD === "1") return undefined;
+    const state = await readNightMode({ queueDir: autonomousQueueDir });
+    if (state.mode !== "on") return undefined;
+    const options = event?.systemPromptOptions;
+    if (!options || typeof options !== "object") return undefined;
+    const normalized = buildAutonomousOddPrompt().replace(/^\n+/, "");
+    const current = typeof options.appendSystemPrompt === "string" ? options.appendSystemPrompt : "";
+    if (!current.includes(normalized)) {
+      options.appendSystemPrompt = current ? `${current}\n\n${normalized}` : normalized;
+    }
+    return undefined;
   });
 
   if (typeof pi.registerCommand === "function") {
