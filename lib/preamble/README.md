@@ -4,7 +4,8 @@ Builds the preamble text prepended to each item's objective so the night session
 never asks the human (S7), records retractable autonomous decisions in the ODD
 feature document's `## Log` (S8/S23), and enforces the reversible vs irreversible
 classification (S21) and repeated-defect escalation rules (S19). No parallel
-ledger format (S22): decisions live only in `odd/tasks/<feature>.md`.
+ledger format (S22): decisions live only in `odd/tasks/<feature>.md`. It serves
+the pump-driven session (`lib/pump/`), not a managed child process.
 
 ## Public API (`public.mjs`)
 

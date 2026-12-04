@@ -1,6 +1,7 @@
 # lib/delivery — automated delivery, hard-bounded (T5: S11, S12, S15)
 
 Delivery is exactly **commit + push (non-force, item branch) + PR creation** (S11).
+It now serves the pump-driven session (`lib/pump/`), not a managed child process.
 Merge, deploy, release, closing issues and force-push are refused **in code, outside
 the prompt** (S12), and provider-consent / maintenance / opaque-token gates are
 passed through to the human, never auto-answered (S15).

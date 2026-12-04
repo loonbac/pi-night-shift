@@ -2,7 +2,7 @@
 
 Frames one item's ODD orchestrator session: work is sliced into verifiable
 units (S18), fan-out worker briefs are bounded, disjoint and separate-worktree
-(S20), and the runner always delegates writing to a worker rather than
+(S20), and the night session always delegates writing to a worker rather than
 implementing inline (S24).
 
 ## Public API (`public.mjs`)

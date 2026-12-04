@@ -94,3 +94,14 @@ pieces) and `tmux-session-name.mjs` (tmux-only, dies in T4). `lib/session/public
 
 L5. Slice plan: T1 (fa60f4e) plus T2 (f1b9bfa) are slice one at roughly 848 lines, so delivery
 uses chained PRs; T3 is slice two.
+
+L6. T3 committed as f7fb07b (extension registers `night_shift_next`/`night_shift_finish` and drops
+`night_shift_run`). T4 committed as 476f172 (4091 deletions: removes `lib/session/`,
+`poll-tmux-session.mjs` and the runner's launch step). T5 is this doc slice (README, AGENTS.md
+section 0 map, and the module READMEs) — no commit SHA yet, the parent owns it. Leftover decisions:
+(a) `createNightModeCheckpoint` stays exported and is documented in `lib/nightmode/README.md` as the
+public probe a session uses to stop claiming between steps when OFF is written — it is the clean way
+for the pump-driven session to stop between `night_shift_next` steps. (b) `lib/watchdog` and
+`deliverWorkUnit` in `lib/delivery` stay in the tree with no non-test consumer for now — open
+decision, not deleted, because they are the bounded guardrails the pump-driven session still relies
+on; defer deleting until a consumer is confirmed.

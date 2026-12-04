@@ -5,7 +5,8 @@ an inactivity timeout. On exhaustion, a consent request, or a session-reported
 block/fail, the item becomes `blocked`/`failed` with the observed cause, the
 queue record is transitioned via `advanceRecord`, and the structured outcome
 carries `advanceQueue: true` so the caller moves to the next item immediately —
-the queue never stalls on one item.
+the queue never stalls on one item. The watchdog now serves the pump-driven
+session (`lib/pump/`), not a managed child process.
 
 ## Public API (`public.mjs`)
 

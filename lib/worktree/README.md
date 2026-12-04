@@ -26,7 +26,7 @@ nothing about sessions, tmux or Pi.
 ## Allowed imports
 
 Only its own files and `internal/`. It imports no other `lib/` module, so any
-consumer (watchdog, runner, future pump) may depend on it without a cycle.
+consumer (watchdog, pump) may depend on it without a cycle.
 
 ## Where to add something new
 

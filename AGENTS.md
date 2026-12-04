@@ -21,10 +21,10 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
 
   | Ruta | Responsabilidad | API pública |
   | :--- | :--- | :--- |
-  | `extension.mjs` | Punto de entrada que Pi carga; registra las 9 tools y `/nightmode` | `register` (default) |
+  | `extension.mjs` | Punto de entrada que Pi carga; registra las 10 tools y `/nightmode` | `register` (default) |
   | `lib/queue/` | Registro de trabajo, claim atómico, transiciones tipadas (T1: S1–S3) | `createRecord`, `readRecord`, `listRecords`, `claimRecord` (`claim`), `transitionRecord` (`transition`), `advanceRecord` |
+  | `lib/pump/` | Pasos explícitos para reclamar y terminar un ítem desde la sesión que el humano ya abrió (T2: S4–S5) | `claimNextNightItem`, `finishNightItem` |
   | `lib/worktree/` | Rama y worktree dedicados por ítem, para revertir una decisión descartando solo ese worktree (T1: S7, S9) | `createWorktree`, `removeWorktree`, `WorktreeError` |
-  | `lib/session/` | Sesión Pi TUI interactiva en `tmux` y verificación `super-yolo`; **en desmantelamiento** por `odd/tasks/night-shift-in-session.md` (T4) (T2: S4–S6, S9) | `launchSession` (`launch`), `verifySuperYoloMode`, y re-export de `lib/worktree/` |
   | `lib/preamble/` | Preámbulo nocturno, decisiones en `## Log`, reversibilidad y defectos repetidos (T3/T11: S7–S8, S19, S21, S23) | `buildNightPreamble`, `buildOddStep3Replacement`, `formatDecisionLogEntry`, `parseDecisionLogEntries`, `appendDecisionToFeatureDoc`, `classifyActionReversibility`, `evaluateRepeatedDefects` |
   | `lib/watchdog/` | Tope de rondas, inactividad, consentimiento y avance al bloquear (T4: S9–S10, S15) | `watchItem` (`watch`), `revertItemWorktree`, `runBoundedQueuePass` |
   | `lib/delivery/` | Entrega acotada (commit/push/PR), rechazo de merge/deploy/release/cierre y passthrough de consentimiento (T5: S11–S12, S15) | `deliverWorkUnit`, `assertPermittedDeliveryAction`, `assertSafeDeliveryCommand`, `inspectHumanGate`, `assertNoAutoConsent` |
@@ -33,8 +33,7 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   | `lib/eligibility/` | Comprobación de elegibilidad del repositorio (ruta ejecutable de verificación) (T8: S16) | `detectVerificationPath`, `checkRepositoryEligibility`, `assertRepositoryEligible` |
   | `lib/verification/` | Puerta de cierre de tarea (`Risk:` + veredicto `gentle-ai-verify` con SHA) (T9: S17, S25) | `parseRiskLine`, `validateVerifierVerdict`, `evaluateTaskClose`, `assertTaskCloseVerified` |
   | `lib/orchestration/` | Encuadre de sesión orquestadora ODD por unidades verificables y fan-out acotado (T10: S18, S20, S24) | `buildOddUnitPlan`, `frameWorkerBrief`, `validateFanOutBatch`, `aggregateWorkerResults` |
-  | `lib/runner/` | Orquestación de punta a punta de una pasada nocturna componiendo módulos vía `public.mjs` (T1–T11: S1–S25), con checkpoint `shouldContinue` opcional que detiene nuevos claims | `runNightShift` (`run`) |
-  | `lib/nightmode/` | Estado explícito ON/OFF (`nightmode.json` atómico), lease entre procesos (`nightmode.runner.lock`, `wx`, pid vivo), checkpoint que lee el archivo antes de cada claim, y al terminar el runner el estado vuelve a `off` (T1: S3–S5) | `readNightMode`, `setNightMode`, `writeNightMode`, `createNightModeCheckpoint` |
+  | `lib/nightmode/` | Estado explícito ON/OFF (`nightmode.json` atómico), lease entre procesos (`nightmode.runner.lock`, `wx`, pid vivo) y una sonda `createNightModeCheckpoint` que lee el archivo antes de cada claim para que OFF detenga los claims. No arranca ningún proceso: la cola la bombea `lib/pump/` (T1: S3–S5) | `readNightMode`, `setNightMode`, `writeNightMode`, `createNightModeCheckpoint` |
   | `odd/tasks/` | Documentos de feature que ODD lee y la delegación exige | — |
 
 - **No editar a mano:** nada generado. `odd/tasks/*.md` los escribe el agente como parte

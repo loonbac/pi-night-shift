@@ -10,6 +10,8 @@ pumped by the Pi session the human already opened (`lib/pump/`).
 - `setNightMode({ queueDir, action, ownerSessionId, now, writeState, isProcessAlive })`.
   Returns the state, plus `alreadyActive` (ON) or `alreadyInactive` (OFF) when nothing changed.
 - `createNightModeCheckpoint(queueDir)` → async `() => boolean`. True while the state file says `on`.
+  This is the public probe a session uses to stop between steps: a loop over claims reads it before each
+  claim, so an OFF written by any process stops the next claim in this one.
 - `writeNightMode`, `normalizeQueueDir`.
 
 ## Files on disk (`queueDir`)
