@@ -23,9 +23,16 @@ const NIGHT_OUTCOMES = [
 const DEFAULT_FEATURE_DOC = "odd/tasks/night-shift.md";
 const DEFAULT_QUEUE_DIR = path.join(os.homedir(), ".pi", "agent", "night-shift", "queue");
 
-function resolveOwnerSessionId(ownerSessionId) {
+// Resolution order: explicit non-empty param > ctx.sessionManager.getSessionId()
+// > PI_SESSION_ID env > null. Tools and commands forward their ctx so a real Pi
+// session resolves without an explicit parameter or env var.
+function resolveOwnerSessionId(ownerSessionId, ctx) {
   if (typeof ownerSessionId === "string" && ownerSessionId.trim().length > 0) {
     return ownerSessionId;
+  }
+  const fromCtx = ctx?.sessionManager?.getSessionId?.();
+  if (typeof fromCtx === "string" && fromCtx.trim().length > 0) {
+    return fromCtx;
   }
   const env = process.env.PI_SESSION_ID;
   if (typeof env === "string" && env.trim().length > 0) {
@@ -529,14 +536,14 @@ export default function register(pi) {
       additionalProperties: false,
     },
     outputSchema: nextOutputSchema,
-    async execute(_toolCallId, params, _signal, onUpdate) {
+    async execute(_toolCallId, params, _signal, onUpdate, ctx) {
       if (typeof onUpdate === "function") {
         onUpdate({
           content: [{ type: "text", text: "Claiming the next night item…" }],
           details: {},
         });
       }
-      const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId);
+      const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId, ctx);
       if (ownerSessionId === null) {
         return fail(new Error("claiming an item needs an ownerSessionId"));
       }
@@ -584,7 +591,7 @@ export default function register(pi) {
       additionalProperties: false,
     },
     outputSchema: finishOutputSchema,
-    async execute(_toolCallId, params, _signal, onUpdate) {
+    async execute(_toolCallId, params, _signal, onUpdate, ctx) {
       if (typeof onUpdate === "function") {
         onUpdate({
           content: [{ type: "text", text: "Recording the night item outcome…" }],
@@ -592,6 +599,7 @@ export default function register(pi) {
         });
       }
       try {
+        const resolvedOwnerSessionId = resolveOwnerSessionId(params.ownerSessionId, ctx);
         const record = await finishNightItem({
           queueDir: params.queueDir,
           id: params.id,
@@ -599,7 +607,7 @@ export default function register(pi) {
           ...(params.commitSha !== undefined ? { commitSha: params.commitSha } : {}),
           ...(params.reason !== undefined ? { reason: params.reason } : {}),
           ...(params.decisions !== undefined ? { decisions: params.decisions } : {}),
-          ...(params.ownerSessionId !== undefined ? { ownerSessionId: params.ownerSessionId } : {}),
+          ...(resolvedOwnerSessionId !== null ? { ownerSessionId: resolvedOwnerSessionId } : {}),
         });
         const result = structuredOk(`Recorded ${params.id} as ${params.outcome}`, { record });
         // S2: keep the unattended loop moving by steering the session to the next
@@ -657,8 +665,8 @@ export default function register(pi) {
       required: ["action"],
       additionalProperties: false,
     },
-    async execute(_toolCallId, params) {
-      const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId);
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId, ctx);
       if (ownerSessionId === null) {
         return fail(new Error("night mode needs an ownerSessionId"));
       }
@@ -704,7 +712,7 @@ export default function register(pi) {
         const tokens = typeof args === "string" ? args.trim().split(/\s+/) : [];
         const action = tokens[0];
         const queueDir = normalizeQueueDir(tokens[1] ?? DEFAULT_QUEUE_DIR);
-        const ownerSessionId = resolveOwnerSessionId(undefined);
+        const ownerSessionId = resolveOwnerSessionId(undefined, ctx);
         if (ownerSessionId === null) {
           const message = "night mode needs an ownerSessionId";
           if (typeof ctx?.ui?.notify === "function") {
