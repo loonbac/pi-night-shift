@@ -811,3 +811,237 @@ test("F3: /nightmode command without ownerSessionId or env returns an error and 
 });
 
 
+
+// --- T3/S4: structured output (outputSchema + structuredContent) --------------
+// Contract (extensions.md:2316-2322): a tool that declares `outputSchema` must
+// return a matching `structuredContent`; the model still receives `content`,
+// programmatic callers (codemode scripts) receive `structuredContent`. A
+// failure that still carries data uses `isError: true` with `structuredContent`.
+
+const STRUCTURED_TOOL_NAMES = ["night_shift_list", "night_shift_next", "night_shift_finish", "night_shift_report"];
+
+test("S4: the four data-returning tools declare an outputSchema and the other six do not", () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  for (const name of EXPECTED_TOOL_NAMES) {
+    const tool = tools.get(name);
+    if (STRUCTURED_TOOL_NAMES.includes(name)) {
+      assert.ok(tool.outputSchema, `${name} must declare outputSchema`);
+      assert.equal(tool.outputSchema.type, "object");
+      assert.equal(typeof tool.outputSchema.properties, "object", `${name} outputSchema must describe the details object`);
+    } else {
+      assert.equal(tool.outputSchema, undefined, `${name} is out of S4 scope and must not declare outputSchema`);
+    }
+  }
+});
+
+test("S4: a real execution of each structured tool returns structuredContent matching its outputSchema", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const callTool = (name, params) => tools.get(name).execute(`call-s4-${name}`, params, undefined, undefined, {});
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s4-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s4", updatedAt: new Date().toISOString() });
+    await callTool("night_shift_enqueue", { queueDir, id: "item-s4", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 });
+
+    const assertMatchesSchema = (name, result) => {
+      assert.ok(Array.isArray(result.content), `${name}: content must stay present for the model`);
+      assert.equal(typeof result.content[0].text, "string");
+      assert.ok(result.structuredContent, `${name} must return structuredContent`);
+      assert.equal(result.structuredContent.error, undefined, `${name} success result carries no error`);
+      const schema = tools.get(name).outputSchema;
+      for (const key of schema.required ?? []) {
+        assert.ok(key in result.structuredContent, `${name} structuredContent must contain required key ${JSON.stringify(key)}`);
+      }
+      assert.deepEqual(result.structuredContent, result.details, `${name}: structuredContent must be the same data as details`);
+    };
+
+    const listed = await callTool("night_shift_list", { queueDir });
+    assert.equal(listed.isError, undefined);
+    assertMatchesSchema("night_shift_list", listed);
+    assert.equal(listed.structuredContent.count, 1);
+    assert.equal(listed.structuredContent.items[0].id, "item-s4");
+
+    const next1 = await callTool("night_shift_next", { queueDir, ownerSessionId: "sess-s4" });
+    assert.equal(next1.isError, undefined);
+    assertMatchesSchema("night_shift_next", next1);
+    assert.equal(next1.structuredContent.item.id, "item-s4");
+    assert.equal(typeof next1.structuredContent.brief.preamble, "string");
+
+    await advanceRecord({ queueDir, id: "item-s4", event: "START" });
+    const finish = await callTool("night_shift_finish", { queueDir, id: "item-s4", outcome: "completed", commitSha: "cafe01", ownerSessionId: "sess-s4" });
+    assert.equal(finish.isError, undefined);
+    assertMatchesSchema("night_shift_finish", finish);
+    assert.equal(finish.structuredContent.record.state, "done");
+
+    // night_shift_next with nothing left: item null plus a stable reason must
+    // remain expressible in the schema.
+    const next2 = await callTool("night_shift_next", { queueDir, ownerSessionId: "sess-s4" });
+    assert.equal(next2.isError, undefined);
+    assertMatchesSchema("night_shift_next", next2);
+    assert.equal(next2.structuredContent.item, null);
+    assert.equal(next2.structuredContent.reason, "queue-empty");
+
+    const report = await callTool("night_shift_report", {
+      runId: "s4-run",
+      startedAt: "2026-12-04T00:00:00Z",
+      finishedAt: "2026-12-04T01:00:00Z",
+      items: [{ id: "item-s4", state: "done", objective: "o", riskLine: "Risk: none", verification: { status: "PASS", commitSha: "cafe01", method: "manual" } }],
+    });
+    assert.equal(report.isError, undefined);
+    assertMatchesSchema("night_shift_report", report);
+    assert.match(report.structuredContent.report, /# Morning report — s4-run/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S4: isError results keep working and carry structuredContent with the error fields", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s4err-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await fs.mkdir(queueDir, { recursive: true });
+    // night_shift_next without an ownerSessionId and without PI_SESSION_ID fails.
+    const prev = process.env.PI_SESSION_ID;
+    delete process.env.PI_SESSION_ID;
+    try {
+      const res = await tools.get("night_shift_next").execute("call-s4-err", { queueDir }, undefined, undefined, {});
+      assert.equal(res.isError, true);
+      assert.equal(typeof res.content[0].text, "string", "the model still receives content on failure");
+      assert.ok(res.structuredContent, "fail(...) must carry structuredContent so scripts still get the data");
+      assert.equal(res.structuredContent.error, "Error");
+      assert.match(res.structuredContent.message, /ownerSessionId/);
+      assert.deepEqual(res.structuredContent, res.details);
+    } finally {
+      if (prev === undefined) delete process.env.PI_SESSION_ID;
+      else process.env.PI_SESSION_ID = prev;
+    }
+    // A queue failure on night_shift_list (corrupt record file) also carries structuredContent.
+    await fs.writeFile(path.join(queueDir, "broken.json"), "{ not json", "utf8");
+    const listErr = await tools.get("night_shift_list").execute("call-s4-lerr", { queueDir }, undefined, undefined, {});
+    assert.equal(listErr.isError, true);
+    assert.ok(listErr.structuredContent.error, "list fail(...) must carry structuredContent.error");
+    assert.equal(typeof listErr.structuredContent.message, "string");
+    assert.deepEqual(listErr.structuredContent, listErr.details);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+// --- T3/S5: truncation of large text results ---------------------------------
+// Contract (extensions.md:2475-2508): truncate with the documented limits
+// (50KB / 2000 lines); when truncated, the text says where the full output was
+// written. The Pi helpers are unreachable here (virtual Pi-loader module), so
+// lib/truncate/ mirrors the documented contract; these tests pin the behavior
+// the tools must have regardless of where the helpers live.
+
+test("S5: night_shift_list truncates a huge listing and names the full-output file", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s5list-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    // ~2600 items x ~90 bytes each > 50KB and > 2000 lines.
+    for (let i = 0; i < 2600; i++) {
+      await tools.get("night_shift_enqueue").execute(
+        `call-s5-e-${i}`,
+        { queueDir, id: `item-${String(i).padStart(5, "0")}`, repositoryPath: "/tmp/r", objective: `objective ${i} `.repeat(6), tokenBudget: 1000 },
+        undefined,
+        undefined,
+        {}
+      );
+    }
+    const res = await tools.get("night_shift_list").execute("call-s5-l", { queueDir }, undefined, undefined, {});
+    assert.equal(res.isError, undefined);
+    const text = res.content[0].text;
+    assert.ok(text.length < 60 * 1024, `truncated text must stay near the 50KB limit, got ${text.length}`);
+    assert.match(text, /\[Output truncated: \d+ of 2600 lines/);
+    assert.match(text, /Full output saved to: (.+\.txt)\]/);
+    const m = text.match(/Full output saved to: (.+\.txt)\]/);
+    const full = await fs.readFile(m[1], "utf8");
+    assert.ok(full.includes("item-02599"), "the full-output file carries the complete listing");
+    assert.ok(full.length > text.length);
+    // The structured data is not truncated away: count is still exact.
+    assert.equal(res.structuredContent.count, 2600);
+    assert.equal(res.details.truncation.truncated, true);
+    assert.equal(res.details.fullOutputPath, m[1]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S5: night_shift_report truncates a huge report and names the full-output file", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s5rep-"));
+  try {
+    const items = Array.from({ length: 1200 }, (_, i) => ({
+      id: `item-${String(i).padStart(5, "0")}`,
+      state: "done",
+      objective: `objective ${i} `.repeat(10),
+      repositoryPath: "/tmp/r",
+      branch: "night-shift/x",
+      prUrl: "https://example.com/pr/1",
+      riskLine: "Risk: none",
+      verification: { status: "PASS", commitSha: "abc", method: "manual" },
+      decisions: [{ id: "D1", question: "q?", decision: "d", rationale: "r ".repeat(20), alternativesConsidered: ["a", "b"], retractableVia: "git revert" }],
+      humanActionsNeeded: ["merge the PR", "watch CI"],
+    }));
+    const res = await tools.get("night_shift_report").execute(
+      "call-s5-r",
+      { runId: "s5-run", startedAt: "2026-12-04T00:00:00Z", finishedAt: "2026-12-04T01:00:00Z", items },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(res.isError, undefined);
+    const text = res.content[0].text;
+    assert.match(text, /\[Output truncated: \d+ of \d+ lines/);
+    assert.match(text, /Full output saved to: (.+\.txt)\]/);
+    const m = text.match(/Full output saved to: (.+\.txt)\]/);
+    const full = await fs.readFile(m[1], "utf8");
+    assert.ok(full.includes("item-01199"), "the full-output file carries the complete report");
+    assert.equal(res.structuredContent.itemCount, 1200, "structured data is not truncated");
+    assert.equal(res.details.fullOutputPath, m[1]);
+    // The structured report text itself is complete; only the model-facing text is truncated.
+    assert.ok(res.structuredContent.report.includes("item-01199"));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S5: a small night_shift_list / night_shift_report is not truncated and writes no file", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s5small-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await tools.get("night_shift_enqueue").execute(
+      "call-s5s-e",
+      { queueDir, id: "item-s5s", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    const listed = await tools.get("night_shift_list").execute("call-s5s-l", { queueDir }, undefined, undefined, {});
+    assert.equal(listed.isError, undefined);
+    assert.ok(!listed.content[0].text.includes("[Output truncated"));
+    assert.equal(listed.details.truncation, undefined, "no truncation record when nothing was truncated");
+    assert.equal(listed.details.fullOutputPath, undefined);
+
+    const report = await tools.get("night_shift_report").execute(
+      "call-s5s-r",
+      { runId: "s", startedAt: "2026-12-04T00:00:00Z", finishedAt: "2026-12-04T01:00:00Z", items: [{ id: "i", state: "queued" }] },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.ok(!report.content[0].text.includes("[Output truncated"));
+    assert.equal(report.details.fullOutputPath, undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
