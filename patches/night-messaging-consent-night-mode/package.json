@@ -1,0 +1,15 @@
+{
+  "name": "pi-night-messaging-consent-night-mode-patch",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Night unattended consent patch for gentle-pi 5.1.0: in SessionMessagingGrants.authorize, a yolo/super-yolo launching session with an active pi-night-shift marker (nightmode.json mode \"on\") authorizes cross-session messages with NO UI prompt; every other case keeps the current behaviour byte-for-byte.",
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^5.9.3"
+  }
+}
