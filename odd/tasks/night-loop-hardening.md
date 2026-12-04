@@ -78,3 +78,42 @@ el camino nuevo nada lo comprueba. El módulo no es huérfano: está desconectad
 L6 (decisión de división): T1+T2 van juntos porque los dos corrigen el control del
 bucle en `extension.mjs`. T3 y T4 van en slices propios: T4 toca seguridad y merece
 revisión aislada, T3 cambia el contrato que reciben los scripts de codemode.
+
+L7 (defectos del primer escritor, dos en un mismo commit): reportó `risk: none`
+teniendo dos defectos. (1) `pi.sendMessage` se llamaba como un solo objeto con
+clave `text`; la API real son dos argumentos y la clave es `content`
+(`extensions.md:1633-1649`). (2) La condición de terminalidad
+`outcome === "completed" && reason === "queue-empty"` era código muerto:
+`finishNightItem` exige `commitSha` en `completed` y `reason` solo en `blocked` y
+`failed` (`lib/pump/finish-night-item.mjs:51-54`), así que esa combinación no
+puede ocurrir. Ambos pasaron los tests porque el `pi` falso acepta lo que se le da.
+Corregido en `d8dc674`; el test ahora rechaza explícitamente la forma con `text`.
+
+L8 (decisión, guardia de entrega): `lib/delivery` sabe rechazar merge, deploy,
+release, publish y force-push, y nadie lo llamaba. Se conecta con
+`pi.on("tool_call")` reutilizando `assertSafeDeliveryCommand`, no con un segundo
+matcher. El README deja de afirmar «no borra datos» porque ningún guardia cubre el
+borrado, y declara el límite real: un comando compuesto o envuelto
+(`cd x && git merge y`, `sh -c "..."`) escapa a un matcher de una línea.
+
+L9 (incidente propio, repetido): destruí el `TMPDIR` de esta sesión con `rm -rf`
+**dos veces**. La segunda, sobre `/tmp/gpAYns6T`, la ruta que un subagente había
+listado como scratch y que era el `TMPDIR` vivo. Efecto: 98 pruebas fallaron de
+golpe tras un commit que había pasado 367, y los subagentes no podían crear su
+directorio temporal (`ENOENT ... mkdtemp`). Causa raíz: traté lo que un subagente
+reporta como basura como basura, sin compararlo con `$TMPDIR`. Regla: nunca
+`rm -rf` en `/tmp` sin comparar la ruta contra `$TMPDIR`; un fallo masivo de
+pruebas justo después de un commit verde se diagnostica como entorno antes que
+como regresión.
+
+L10 (fronteras de slice): tres commits, 1342 líneas. Slice A = `d8dc674` (contrato
+de progreso y avance). Slice B = `eeae8f4` (guardias de entrega, toca seguridad:
+se revisa solo). Slice C = `9503700` (contrato programático y truncado). Cada uno
+pasa la suite por separado.
+
+L11 (límite declarado): `@earendil-works/pi-coding-agent` es un módulo virtual del
+cargador de Pi, no un paquete instalado: importarlo rompe `node --test` con
+`ERR_MODULE_NOT_FOUND`. Por eso `lib/truncate` replica los límites documentados
+(50KB / 2000 líneas) y los mismos campos de resultado, en vez de importar
+`truncateHead` o fingir el import. Si Pi expone los helpers, `lib/truncate` puede
+re-exportarlos.
