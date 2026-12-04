@@ -36,6 +36,36 @@ npm test && npm run typecheck
 conocida: se niega a adivinar. `apply` deja backup con manifiesto en
 `~/.pi/agent/backups/<nombre>-patch-<fecha>/`.
 
+### `npm test` aquí miente, y hay que saber por qué
+
+Dos trampas distintas, las dos comprobadas:
+
+**Trampa 1 — un skip silencioso no es verde.** Los tests de bytes dependen de encontrar un
+`gentle-pi` **prístino** en la máquina. Si el instalado está parcheado, un módulo hermano
+se salta sus tests de comportamiento en vez de fallar, y `fail 0` con `skipped 6` parece
+verde sin serlo. Lee siempre la línea de `skipped`, no solo `fail`:
+
+```sh
+node --test 2>&1 | grep -E '^ℹ (tests|pass|fail|skipped)'
+```
+
+En esta máquina el árbol `/home/loonbac/.pi/agent/npm/node_modules/gentle-pi` **sí existe**;
+lo que no existe es un árbol *sin tocar*, porque nuestros parches están aplicados. Ese es el
+motivo real del skip, y no es el mismo motivo que el de otra máquina. Un módulo que se
+defiende de esto con `GENTLE_PI_ROOT` puede apuntar a un backup prístino, y si lo copias a
+mano, copia `scripts/` también o todo falla con `Cannot find module`, que parece regresión
+y no lo es.
+
+Nuestros dos módulos no se saltan nada: **0 skipped**, porque leen el fichero instalado y
+comparan digests en vez de exigir un árbol prístino completo.
+
+**Trampa 2 — nunca borres `$TMPDIR`.** Pasó de verdad: una sesión borró `$TMPDIR`
+tratándolo como scratch de un subagente, y la suite se cayó con 98 fallos tras 383 verdes.
+**Compara siempre la ruta contra `$TMPDIR` antes de borrar nada bajo `/tmp`.**
+
+Resultado actual en esta máquina: **444 tests, 444 pass, 0 fail, 0 skipped.** Si la cuenta
+baja de 48 sin haber tocado los módulos, algo se está saltando.
+
 ## Orden de composición
 
 Los módulos de `parches-loon` y estos comparten `extensions/gentle-ai.ts`:
