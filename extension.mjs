@@ -7,8 +7,16 @@ import { buildNightPreamble } from "./lib/preamble/public.mjs";
 import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
-import { runNightShift } from "./lib/runner/public.mjs";
-import { setNightMode, createNightModeCheckpoint, normalizeQueueDir } from "./lib/nightmode/public.mjs";
+import { claimNextNightItem, finishNightItem } from "./lib/pump/public.mjs";
+import { setNightMode, normalizeQueueDir } from "./lib/nightmode/public.mjs";
+
+// Outcomes finishNightItem records, derived from the queue's state vocabulary so
+// the schema and the pump agree without retyping the strings here. completed maps
+// to the done state; blocked and failed are queue states.
+const NIGHT_OUTCOMES = [
+  "completed",
+  ...WORK_ITEM_STATES.filter((state) => state === "blocked" || state === "failed"),
+];
 
 const DEFAULT_FEATURE_DOC = "odd/tasks/night-shift.md";
 const DEFAULT_QUEUE_DIR = path.join(os.homedir(), ".pi", "agent", "night-shift", "queue");
@@ -345,48 +353,84 @@ export default function register(pi) {
   });
 
   pi.registerTool({
-    name: "night_shift_run",
-    label: "Night Shift: Run Queue",
-    description: "Run the unattended night-shift runner over a queue directory and return the morning report (S1-S25).",
-    promptSnippet: "Execute queued night-shift work items and return the morning report.",
+    name: "night_shift_next",
+    label: "Night Shift: Next Item",
+    description: "Claim the next queued night work item for this session (S5). Returns the item brief, or item null plus a stable reason when nothing is available.",
+    promptSnippet: "Claim the next queued night work item for this session.",
     parameters: {
       type: "object",
       properties: {
         queueDir: { type: "string", description: "Path to the queue directory" },
-        ownerSessionId: { type: "string", description: "Session ID owning claimed items" },
-        worktreeRoot: { type: "string", description: "Optional base directory for dedicated worktrees" },
-        featureDocPath: { type: "string", description: "Canonical ODD feature doc path (odd/tasks/<name>.md)" },
-        verificationCommand: {
-          type: "object",
-          description: "Optional explicit verification command",
-          properties: {
-            command: { type: "string" },
-            args: { type: "array", items: { type: "string" } },
-          },
-          required: ["command"],
-        },
-        maxRepairRounds: { type: "number", description: "Maximum repair rounds per item (S10)" },
-        inactivityTimeoutMs: { type: "number", description: "Inactivity timeout in ms per item (S10)" },
-        maxDurationMs: {
-          type: "number",
-          description: "Optional wall-clock cap in ms per item; the item is blocked/failed at the cap even if active (S10). Defaults to 30 minutes (1800000).",
-        },
-        baseBranch: { type: "string", description: "Base branch for PR creation" },
-        runId: { type: "string", description: "Optional run identifier" },
-        piArgs: {
-          type: "array",
-          items: { type: "string" },
-          description:
-            "Optional CLI arguments for spawned pi sessions (e.g. --model; headless flags like --print/-p are rejected by S5)",
-        },
+        ownerSessionId: { type: "string", description: "Session ID owning the claimed item" },
       },
-      required: ["queueDir", "ownerSessionId"],
+      required: ["queueDir"],
       additionalProperties: false,
     },
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, onUpdate) {
+      if (typeof onUpdate === "function") {
+        onUpdate("Claiming the next night item…");
+      }
+      const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId);
+      if (ownerSessionId === null) {
+        return fail(new Error("claiming an item needs an ownerSessionId"));
+      }
       try {
-        const result = await runNightShift(params);
-        return ok(result.report, result);
+        const result = await claimNextNightItem({
+          queueDir: params.queueDir,
+          ownerSessionId,
+        });
+        if (result.item === null) {
+          return ok(`No item available: ${result.reason}`, result);
+        }
+        return ok(`Claimed ${result.item.id}`, result);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "night_shift_finish",
+    label: "Night Shift: Finish Item",
+    description: "Record the outcome of a night work item and advance the queue (S5).",
+    promptSnippet: "Record an item's outcome and advance the queue.",
+    parameters: {
+      type: "object",
+      properties: {
+        queueDir: { type: "string", description: "Path to the queue directory" },
+        id: { type: "string", description: "Work item ID" },
+        outcome: {
+          type: "string",
+          enum: [...NIGHT_OUTCOMES],
+          description: "Outcome to record",
+        },
+        commitSha: { type: "string", description: "Commit SHA for a completed outcome" },
+        reason: { type: "string", description: "Reason for a blocked or failed outcome" },
+        decisions: {
+          type: "array",
+          items: { type: "object" },
+          description: "Decisions recorded for the item",
+        },
+        ownerSessionId: { type: "string", description: "Session ID owning the item" },
+      },
+      required: ["queueDir", "id", "outcome"],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, onUpdate) {
+      if (typeof onUpdate === "function") {
+        onUpdate("Recording the night item outcome…");
+      }
+      try {
+        const record = await finishNightItem({
+          queueDir: params.queueDir,
+          id: params.id,
+          outcome: params.outcome,
+          ...(params.commitSha !== undefined ? { commitSha: params.commitSha } : {}),
+          ...(params.reason !== undefined ? { reason: params.reason } : {}),
+          ...(params.decisions !== undefined ? { decisions: params.decisions } : {}),
+          ...(params.ownerSessionId !== undefined ? { ownerSessionId: params.ownerSessionId } : {}),
+        });
+        return ok(`Recorded ${params.id} as ${params.outcome}`, { record });
       } catch (err) {
         return fail(err);
       }
@@ -427,12 +471,6 @@ export default function register(pi) {
           queueDir,
           action: params.action,
           ownerSessionId,
-          startRunner: () =>
-            runNightShift({
-              queueDir,
-              ownerSessionId,
-              shouldContinue: createNightModeCheckpoint(queueDir),
-            }),
         });
         const text =
           result.mode === "on"
@@ -467,12 +505,6 @@ export default function register(pi) {
           queueDir,
           action,
           ownerSessionId,
-          startRunner: () =>
-            runNightShift({
-              queueDir,
-              ownerSessionId,
-              shouldContinue: createNightModeCheckpoint(queueDir),
-            }),
         });
         return `Night mode ${result.mode}`;
       },

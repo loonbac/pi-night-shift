@@ -4,6 +4,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import register from "./extension.mjs";
+import { writeNightMode } from "./lib/nightmode/public.mjs";
+import { advanceRecord } from "./lib/queue/public.mjs";
 
 const EXPECTED_TOOL_NAMES = [
   "night_shift_enqueue",
@@ -13,7 +15,8 @@ const EXPECTED_TOOL_NAMES = [
   "night_shift_plan_item",
   "night_shift_verify_close",
   "night_shift_report",
-  "night_shift_run",
+  "night_shift_next",
+  "night_shift_finish",
   "night_shift_nightmode",
 ];
 
@@ -37,7 +40,7 @@ test("importing extension.mjs exports a register function with zero side effects
   assert.equal(typeof register, "function");
 });
 
-test("register(pi) registers all 9 tools with valid JSON Schema parameters and exactly the /nightmode command", () => {
+test("register(pi) registers all 10 tools with valid JSON Schema parameters and exactly the /nightmode command", () => {
   const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
   register(pi);
 
@@ -90,21 +93,7 @@ test("register(pi) succeeds when pi.registerCommand is absent", () => {
   assert.equal(tools.size, EXPECTED_TOOL_NAMES.length);
 });
 
-test("night_shift_run schema exposes optional piArgs as an array of strings", () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_run");
-  const piArgs = tool.parameters.properties.piArgs;
-  assert.ok(piArgs, "night_shift_run must declare piArgs");
-  assert.equal(piArgs.type, "array");
-  assert.deepEqual(piArgs.items, { type: "string" });
-  assert.equal(
-    piArgs.description,
-    "Optional CLI arguments for spawned pi sessions (e.g. --model; headless flags like --print/-p are rejected by S5)"
-  );
-  assert.ok(!tool.parameters.required.includes("piArgs"), "piArgs must remain optional");
-  assert.equal(tool.parameters.additionalProperties, false);
-});
+
 
 test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close, report, and run", async () => {
   const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
@@ -257,27 +246,128 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
     assert.equal(eligible.isError, undefined);
     assert.equal(eligible.details.eligible, true);
 
-    // 8. Run against empty queue dir, with optional piArgs passed through the tool
-    const emptyQueueDir = path.join(root, "empty-queue");
-    const runRes = await callTool("night_shift_run", {
-      queueDir: emptyQueueDir,
-      ownerSessionId: "bot-alpha",
-      runId: "ext-empty-run",
-      piArgs: ["--model", "provider/id"],
+    // 8. Night pump flow: nightmode on, next claims a brief, finish completes
+    //    with a commit sha, and next then returns queue-empty.
+    await writeNightMode({
+      queueDir,
+      mode: "on",
+      ownerSessionId: "sess-flow",
+      updatedAt: new Date().toISOString(),
     });
-    assert.equal(runRes.isError, undefined);
-    assert.equal(runRes.details.runId, "ext-empty-run");
-    assert.deepEqual(runRes.details.items, []);
-    assert.match(runRes.details.report, /# Morning report — ext-empty-run/);
+    const flowEnq = await callTool("night_shift_enqueue", {
+      queueDir,
+      id: "task-flow",
+      repositoryPath: emptyRepo,
+      objective: "Pump flow objective",
+      tokenBudget: 10_000,
+    });
+    assert.equal(flowEnq.details.record.state, "queued");
 
-    // 8b. Non-array piArgs through the tool surfaces as a TypeError tool failure
-    const badPiArgsRes = await callTool("night_shift_run", {
-      queueDir: emptyQueueDir,
-      ownerSessionId: "bot-alpha",
-      piArgs: "--model",
+    const next1 = await callTool("night_shift_next", {
+      queueDir,
+      ownerSessionId: "sess-flow",
     });
-    assert.equal(badPiArgsRes.isError, true);
-    assert.equal(badPiArgsRes.details.error, "TypeError");
+    assert.equal(next1.isError, undefined);
+    assert.equal(next1.details.item.state, "claimed");
+    assert.equal(next1.details.brief.id, "task-flow");
+
+    // Claim leaves the item in `claimed`; start it before completing.
+    await advanceRecord({ queueDir, id: "task-flow", event: "START" });
+
+    const finish = await callTool("night_shift_finish", {
+      queueDir,
+      id: "task-flow",
+      outcome: "completed",
+      commitSha: "abcdef0",
+      ownerSessionId: "sess-flow",
+    });
+    assert.equal(finish.isError, undefined);
+    assert.equal(finish.details.record.state, "done");
+    assert.equal(finish.details.record.observedCommitSha, "abcdef0");
+
+    const next2 = await callTool("night_shift_next", {
+      queueDir,
+      ownerSessionId: "sess-flow",
+    });
+    assert.equal(next2.isError, undefined);
+    assert.equal(next2.details.item, null);
+    assert.equal(next2.details.reason, "queue-empty");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("night_shift_next and night_shift_finish call onUpdate with non-empty text", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-onupdate-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await fs.mkdir(queueDir, { recursive: true });
+    await writeNightMode({
+      queueDir,
+      mode: "on",
+      ownerSessionId: "sess-U",
+      updatedAt: new Date().toISOString(),
+    });
+    await tools.get("night_shift_enqueue").execute(
+      "call-onupdate-e",
+      { queueDir, id: "item-u", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+
+    const nextUpdates = [];
+    const nextRes = await tools.get("night_shift_next").execute(
+      "call-onupdate-n",
+      { queueDir, ownerSessionId: "sess-U" },
+      undefined,
+      (text) => nextUpdates.push(text)
+    );
+    assert.equal(nextRes.isError, undefined);
+    assert.ok(nextUpdates.length >= 1, "night_shift_next must call onUpdate");
+    assert.ok(nextUpdates.every((t) => typeof t === "string" && t.length > 0));
+
+    await advanceRecord({ queueDir, id: "item-u", event: "START" });
+    const finishUpdates = [];
+    const finishRes = await tools.get("night_shift_finish").execute(
+      "call-onupdate-f",
+      { queueDir, id: "item-u", outcome: "completed", commitSha: "deadbeef" },
+      undefined,
+      (text) => finishUpdates.push(text)
+    );
+    assert.equal(finishRes.isError, undefined);
+    assert.ok(finishUpdates.length >= 1, "night_shift_finish must call onUpdate");
+    assert.ok(finishUpdates.every((t) => typeof t === "string" && t.length > 0));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("night_shift_finish surfaces MissingOutcomeFieldError through the fail helper with isError true", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-missingoutcome-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await fs.mkdir(queueDir, { recursive: true });
+    await tools.get("night_shift_enqueue").execute(
+      "call-miss-e",
+      { queueDir, id: "item-m", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    const res = await tools.get("night_shift_finish").execute(
+      "call-miss-f",
+      { queueDir, id: "item-m", outcome: "completed" },
+      undefined,
+      undefined
+    );
+    assert.equal(res.isError, true);
+    assert.equal(res.details.error, "MissingOutcomeFieldError");
+    assert.match(res.details.message, /completed outcome requires a commitSha/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -448,31 +538,4 @@ test("F3: /nightmode command without ownerSessionId or env returns an error and 
   }
 });
 
-test("night_shift_run schema exposes optional maxDurationMs (type number) and forwards it to runNightShift", async () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_run");
-  const maxDurationMs = tool.parameters.properties.maxDurationMs;
-  assert.ok(maxDurationMs, "night_shift_run must declare maxDurationMs");
-  assert.equal(maxDurationMs.type, "number");
-  assert.ok(!tool.parameters.required.includes("maxDurationMs"), "maxDurationMs must remain optional");
-  assert.equal(tool.parameters.additionalProperties, false);
 
-  // Forwarding: an invalid maxDurationMs passed through the tool reaches
-  // runNightShift validation and surfaces as a TypeError tool failure.
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-maxdur-"));
-  try {
-    const bad = await tool.execute(
-      "call-run-maxdur-bad",
-      { queueDir: path.join(root, "queue"), ownerSessionId: "bot-alpha", maxDurationMs: -1 },
-      undefined,
-      undefined,
-      {}
-    );
-    assert.equal(bad.isError, true);
-    assert.equal(bad.details.error, "TypeError");
-    assert.match(bad.details.message, /maxDurationMs/);
-  } finally {
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
