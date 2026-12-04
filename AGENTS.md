@@ -23,7 +23,8 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   | :--- | :--- | :--- |
   | `extension.mjs` | Punto de entrada que Pi carga; registra las 9 tools y `/nightmode` | `register` (default) |
   | `lib/queue/` | Registro de trabajo, claim atómico, transiciones tipadas (T1: S1–S3) | `createRecord`, `readRecord`, `listRecords`, `claimRecord` (`claim`), `transitionRecord` (`transition`), `advanceRecord` |
-  | `lib/session/` | Sesión Pi TUI interactiva en `tmux`, worktree dedicado y verificación `super-yolo` (T2: S4–S6, S9) | `launchSession` (`launch`), `createWorktree`, `removeWorktree`, `verifySuperYoloMode` |
+  | `lib/worktree/` | Rama y worktree dedicados por ítem, para revertir una decisión descartando solo ese worktree (T1: S7, S9) | `createWorktree`, `removeWorktree`, `WorktreeError` |
+  | `lib/session/` | Sesión Pi TUI interactiva en `tmux` y verificación `super-yolo`; **en desmantelamiento** por `odd/tasks/night-shift-in-session.md` (T4) (T2: S4–S6, S9) | `launchSession` (`launch`), `verifySuperYoloMode`, y re-export de `lib/worktree/` |
   | `lib/preamble/` | Preámbulo nocturno, decisiones en `## Log`, reversibilidad y defectos repetidos (T3/T11: S7–S8, S19, S21, S23) | `buildNightPreamble`, `buildOddStep3Replacement`, `formatDecisionLogEntry`, `parseDecisionLogEntries`, `appendDecisionToFeatureDoc`, `classifyActionReversibility`, `evaluateRepeatedDefects` |
   | `lib/watchdog/` | Tope de rondas, inactividad, consentimiento y avance al bloquear (T4: S9–S10, S15) | `watchItem` (`watch`), `revertItemWorktree`, `runBoundedQueuePass` |
   | `lib/delivery/` | Entrega acotada (commit/push/PR), rechazo de merge/deploy/release/cierre y passthrough de consentimiento (T5: S11–S12, S15) | `deliverWorkUnit`, `assertPermittedDeliveryAction`, `assertSafeDeliveryCommand`, `inspectHumanGate`, `assertNoAutoConsent` |

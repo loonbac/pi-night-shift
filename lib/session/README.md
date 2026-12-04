@@ -14,7 +14,8 @@ objective is ever delivered to the session.
   → TUI readiness → `/gentle:mode super-yolo` + Enter → capture-pane verification
   → objective. On verification failure it kills the session, removes the
   worktree and throws `ModeVerificationError`; the objective is never sent unverified.
-- `createWorktree` / `removeWorktree` — dedicated branch+worktree per item (S9).
+- `createWorktree` / `removeWorktree` — dedicated branch+worktree per item (S9);
+  they now live in `lib/worktree/` and are re-exported here for compatibility.
 - `verifySuperYoloMode` — bounded `tmux capture-pane` poll for the super-yolo marker.
 - Named errors: `HeadlessSessionUnsupportedError`, `TmuxUnavailableError`,
   `ModeVerificationError`, `WorktreeError`.
