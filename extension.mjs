@@ -8,7 +8,9 @@ import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
 import { claimNextNightItem, finishNightItem } from "./lib/pump/public.mjs";
-import { setNightMode, normalizeQueueDir } from "./lib/nightmode/public.mjs";
+import { setNightMode, normalizeQueueDir, readNightMode } from "./lib/nightmode/public.mjs";
+import { guardBashDeliveryCommand } from "./lib/delivery/public.mjs";
+import { applyHeadTruncation } from "./lib/truncate/public.mjs";
 
 // Outcomes finishNightItem records, derived from the queue's state vocabulary so
 // the schema and the pump agree without retyping the strings here. completed maps
@@ -32,6 +34,12 @@ function resolveOwnerSessionId(ownerSessionId) {
   return null;
 }
 
+// S4 (extensions.md:2316-2322): tools that declare `outputSchema` return
+// `structuredContent` matching it; the model still receives `content`, while
+// programmatic callers (codemode scripts) receive `structuredContent`. The
+// schema describes the same data already carried in `details`, so the two are
+// the same object. `fail` carries `structuredContent` too: an `isError: true`
+// result keeps its data for scripts instead of throwing.
 function ok(text, details) {
   return {
     content: [{ type: "text", text }],
@@ -39,15 +47,144 @@ function ok(text, details) {
   };
 }
 
+function structuredOk(text, details) {
+  return {
+    content: [{ type: "text", text }],
+    details,
+    structuredContent: details,
+  };
+}
+
 function fail(err) {
   const error = err?.name ?? "Error";
   const message = err?.message ?? String(err);
+  const details = { error, message };
   return {
     content: [{ type: "text", text: `${error}: ${message}` }],
-    details: { error, message },
+    details,
+    structuredContent: details,
     isError: true,
   };
 }
+
+// S4 output schemas. They describe exactly the `details` payloads the tools
+// already return; nothing was restructured. A queue record's optional fields
+// (branch, prUrl, reason, decisions, verification, createdAt, updatedAt) stay
+// optional, and `observedCommitSha` (set by finishNightItem) is admitted via
+// additionalProperties.
+const recordSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    repositoryPath: { type: "string" },
+    objective: { type: "string" },
+    state: { type: "string", enum: [...WORK_ITEM_STATES] },
+    ownerSessionId: { type: ["string", "null"] },
+    tokenBudget: { type: "number" },
+    branch: { type: "string" },
+    prUrl: { type: "string" },
+    reason: { type: "string" },
+    decisions: { type: "array", items: { type: "object" } },
+    verification: { type: "object" },
+    createdAt: { type: "string" },
+    updatedAt: { type: "string" },
+  },
+  required: ["id", "repositoryPath", "objective", "state", "ownerSessionId", "tokenBudget"],
+  additionalProperties: true,
+};
+
+const truncationSchema = {
+  type: "object",
+  properties: {
+    content: { type: "string" },
+    truncated: { type: "boolean" },
+    truncatedBy: { type: ["string", "null"] },
+    totalLines: { type: "number" },
+    totalBytes: { type: "number" },
+    outputLines: { type: "number" },
+    outputBytes: { type: "number" },
+    lastLinePartial: { type: "boolean" },
+    firstLineExceedsLimit: { type: "boolean" },
+    maxLines: { type: "number" },
+    maxBytes: { type: "number" },
+  },
+  required: [
+    "content",
+    "truncated",
+    "truncatedBy",
+    "totalLines",
+    "totalBytes",
+    "outputLines",
+    "outputBytes",
+    "lastLinePartial",
+    "firstLineExceedsLimit",
+    "maxLines",
+    "maxBytes",
+  ],
+  additionalProperties: false,
+};
+
+const listOutputSchema = {
+  type: "object",
+  properties: {
+    items: { type: "array", items: recordSchema },
+    count: { type: "number" },
+    truncation: truncationSchema,
+    fullOutputPath: { type: ["string", "null"] },
+  },
+  required: ["items", "count"],
+  additionalProperties: false,
+};
+
+const briefSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    objective: { type: "string" },
+    repositoryPath: { type: "string" },
+    branch: { type: "string" },
+    preamble: { type: "string" },
+    tokenBudget: { type: "number" },
+  },
+  required: ["id", "objective", "repositoryPath", "branch", "preamble", "tokenBudget"],
+  additionalProperties: false,
+};
+
+// With nothing to claim the result is `{ item: null, reason }` (no brief);
+// with a claim it is `{ item, brief }` (no reason). Both shapes stay
+// expressible: `item` is the only required key.
+const nextOutputSchema = {
+  type: "object",
+  properties: {
+    item: { anyOf: [recordSchema, { type: "null" }] },
+    brief: briefSchema,
+    reason: { type: "string" },
+  },
+  required: ["item"],
+  additionalProperties: false,
+};
+
+const finishOutputSchema = {
+  type: "object",
+  properties: {
+    record: recordSchema,
+  },
+  required: ["record"],
+  additionalProperties: false,
+};
+
+const reportOutputSchema = {
+  type: "object",
+  properties: {
+    runId: { type: "string" },
+    itemCount: { type: "number" },
+    report: { type: "string" },
+    truncation: truncationSchema,
+    fullOutputPath: { type: ["string", "null"] },
+  },
+  required: ["runId", "itemCount", "report"],
+  additionalProperties: false,
+};
 
 function formatQueueList(items) {
   if (items.length === 0) return "No work items in queue.";
@@ -112,11 +249,23 @@ export default function register(pi) {
       required: ["queueDir"],
       additionalProperties: false,
     },
+    // S5: the listing can grow past the 50KB/2000-line limit, so the text is
+    // truncated (documented Pi limits, mirrored in lib/truncate/) and, when
+    // truncated, the full output is written to a file named in the text.
+    outputSchema: listOutputSchema,
     async execute(_toolCallId, params) {
       try {
         const all = await listRecords({ queueDir: params.queueDir });
         const items = params.state ? all.filter((item) => item.state === params.state) : all;
-        return ok(formatQueueList(items), { items, count: items.length });
+        const { text, truncation, fullOutputPath } = await applyHeadTruncation(formatQueueList(items), {
+          filePrefix: "night_shift_list",
+        });
+        const details = {
+          items,
+          count: items.length,
+          ...(truncation.truncated ? { truncation, fullOutputPath } : {}),
+        };
+        return structuredOk(text, details);
       } catch (err) {
         return fail(err);
       }
@@ -337,6 +486,9 @@ export default function register(pi) {
       required: ["runId", "startedAt", "finishedAt", "items"],
       additionalProperties: false,
     },
+    // S5: a long night produces a report past the 50KB/2000-line limit; the
+    // text is truncated and the full report written to a named file.
+    outputSchema: reportOutputSchema,
     async execute(_toolCallId, params) {
       try {
         const report = renderMorningReport({
@@ -345,7 +497,16 @@ export default function register(pi) {
           finishedAt: params.finishedAt,
           items: params.items,
         });
-        return ok(report, { runId: params.runId, itemCount: params.items.length, report });
+        const { text, truncation, fullOutputPath } = await applyHeadTruncation(report, {
+          filePrefix: "night_shift_report",
+        });
+        const details = {
+          runId: params.runId,
+          itemCount: params.items.length,
+          report,
+          ...(truncation.truncated ? { truncation, fullOutputPath } : {}),
+        };
+        return structuredOk(text, details);
       } catch (err) {
         return fail(err);
       }
@@ -357,6 +518,7 @@ export default function register(pi) {
     label: "Night Shift: Next Item",
     description: "Claim the next queued night work item for this session (S5). Returns the item brief, or item null plus a stable reason when nothing is available.",
     promptSnippet: "Claim the next queued night work item for this session.",
+    promptGuidelines: ["Use night_shift_next to claim the next queued night work item for this session."],
     parameters: {
       type: "object",
       properties: {
@@ -366,9 +528,13 @@ export default function register(pi) {
       required: ["queueDir"],
       additionalProperties: false,
     },
+    outputSchema: nextOutputSchema,
     async execute(_toolCallId, params, _signal, onUpdate) {
       if (typeof onUpdate === "function") {
-        onUpdate("Claiming the next night item…");
+        onUpdate({
+          content: [{ type: "text", text: "Claiming the next night item…" }],
+          details: {},
+        });
       }
       const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId);
       if (ownerSessionId === null) {
@@ -380,9 +546,9 @@ export default function register(pi) {
           ownerSessionId,
         });
         if (result.item === null) {
-          return ok(`No item available: ${result.reason}`, result);
+          return structuredOk(`No item available: ${result.reason}`, result);
         }
-        return ok(`Claimed ${result.item.id}`, result);
+        return structuredOk(`Claimed ${result.item.id}`, result);
       } catch (err) {
         return fail(err);
       }
@@ -394,6 +560,7 @@ export default function register(pi) {
     label: "Night Shift: Finish Item",
     description: "Record the outcome of a night work item and advance the queue (S5).",
     promptSnippet: "Record an item's outcome and advance the queue.",
+    promptGuidelines: ["Use night_shift_finish to record an item's outcome and advance the queue."],
     parameters: {
       type: "object",
       properties: {
@@ -416,9 +583,13 @@ export default function register(pi) {
       required: ["queueDir", "id", "outcome"],
       additionalProperties: false,
     },
+    outputSchema: finishOutputSchema,
     async execute(_toolCallId, params, _signal, onUpdate) {
       if (typeof onUpdate === "function") {
-        onUpdate("Recording the night item outcome…");
+        onUpdate({
+          content: [{ type: "text", text: "Recording the night item outcome…" }],
+          details: {},
+        });
       }
       try {
         const record = await finishNightItem({
@@ -430,7 +601,33 @@ export default function register(pi) {
           ...(params.decisions !== undefined ? { decisions: params.decisions } : {}),
           ...(params.ownerSessionId !== undefined ? { ownerSessionId: params.ownerSessionId } : {}),
         });
-        return ok(`Recorded ${params.id} as ${params.outcome}`, { record });
+        const result = structuredOk(`Recorded ${params.id} as ${params.outcome}`, { record });
+        // S2: keep the unattended loop moving by steering the session to the next
+        // item. Fired exactly once per successful finish: this call sits after the
+        // finish and before the return, and the terminal guard below is the only
+        // place a message is emitted, so a single finish can never send twice.
+        if (typeof pi.sendMessage === "function") {
+          // S3: a completed outcome is terminal for that item; draining the whole
+          // queue is reported by the next night_shift_next call. Night-mode OFF
+          // also suppresses the steer.
+          const terminal = params.outcome === "completed";
+          const mode = await readNightMode({ queueDir: params.queueDir });
+          if (!terminal && mode.mode === "on") {
+            await pi.sendMessage(
+              {
+                customType: "night-shift-loop",
+                content: "Use night_shift_next to claim the next queued night item.",
+                display: true,
+                details: {},
+              },
+              {
+                deliverAs: "steer",
+                triggerTurn: true,
+              }
+            );
+          }
+        }
+        return result;
       } catch (err) {
         return fail(err);
       }
@@ -481,6 +678,16 @@ export default function register(pi) {
         return fail(err);
       }
     },
+  });
+
+  // S6/S12: the delivery guards run on every bash tool call, not only inside
+  // deliverWorkUnit. The handler judges and never rewrites: it returns the
+  // documented { block: true, reason } (extensions.md:971-1010) or nothing at all.
+  pi.on("tool_call", (event) => {
+    if (event?.toolName !== "bash") {
+      return undefined;
+    }
+    return guardBashDeliveryCommand(event.input?.command);
   });
 
   if (typeof pi.registerCommand === "function") {

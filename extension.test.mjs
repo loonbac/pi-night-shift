@@ -23,9 +23,25 @@ const EXPECTED_TOOL_NAMES = [
 function createFakePi({ withRegisterCommand = true } = {}) {
   const tools = new Map();
   const commands = new Map();
+  const sentMessages = [];
+  const handlers = new Map();
   const pi = {
     registerTool(def) {
       tools.set(def.name, def);
+    },
+    async sendMessage(message, options) {
+      sentMessages.push([message, options]);
+    },
+    on(eventName, handler) {
+      const list = handlers.get(eventName) ?? [];
+      list.push(handler);
+      handlers.set(eventName, list);
+      return () => {
+        handlers.set(
+          eventName,
+          (handlers.get(eventName) ?? []).filter((h) => h !== handler)
+        );
+      };
     },
   };
   if (withRegisterCommand) {
@@ -33,7 +49,7 @@ function createFakePi({ withRegisterCommand = true } = {}) {
       commands.set(name, def);
     };
   }
-  return { pi, tools, commands };
+  return { pi, tools, commands, sentMessages, handlers };
 }
 
 test("importing extension.mjs exports a register function with zero side effects", () => {
@@ -297,7 +313,134 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
   }
 });
 
-test("night_shift_next and night_shift_finish call onUpdate with non-empty text", async () => {
+// --- S6: delivery guards connected through pi.on("tool_call") -----------------
+// Contract (extensions.md:971-1010, dist/core/extensions/types.d.ts:1117): the
+// handler receives (event, ctx), reads event.input.command for the bash tool, and
+// returns { block: true, reason?: string } to block or nothing at all to let the
+// call run untouched.
+
+function callToolCallEvent(fake, toolName, input) {
+  const handler = (fake.handlers.get("tool_call") ?? [])[0];
+  assert.equal(typeof handler, "function", 'register(pi) must subscribe one handler with pi.on("tool_call", ...)');
+  const event = { type: "tool_call", toolName, toolCallId: "call-guard", input };
+  return { event, result: handler(event, {}) };
+}
+
+function runBashGuard(fake, command) {
+  const { event, result } = callToolCallEvent(fake, "bash", { command });
+  return { event, result };
+}
+
+test('S6: register(pi) subscribes to the "tool_call" event', () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const list = fake.handlers.get("tool_call") ?? [];
+  assert.equal(list.length, 1, 'exactly one "tool_call" handler must be registered');
+  assert.equal(typeof list[0], "function");
+});
+
+test("S6: a forbidden delivery command blocks with { block: true, reason } naming the action and lib/delivery", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const cases = [
+    ["git merge origin/master", "merge"],
+    ["gh pr merge 42 --merge", "merge"],
+    ["gh release create v1.0.0", "release"],
+    ["npm publish --access public", "publish"],
+    ["git push --force origin night/item-1", "force-push"],
+    ["git push -u origin master", "push-default-branch"],
+    ["gh issue close 12", "close-issue"],
+    ["git push --delete origin feat", "delete-branch"],
+    ["./deploy.sh", "deploy"],
+  ];
+  for (const [command, action] of cases) {
+    const { result, event } = await runBashGuard(fake, command);
+    assert.notEqual(result, undefined, `${command} must be blocked`);
+    assert.deepEqual(
+      Object.keys(result).sort(),
+      ["block", "reason"],
+      `${command} must return exactly the documented { block, reason } shape`
+    );
+    assert.equal(result.block, true, `${command} must set block: true`);
+    assert.equal(typeof result.reason, "string", `${command} must carry a reason`);
+    assert.ok(
+      result.reason.includes(JSON.stringify(action)),
+      `reason for ${command} must name the matched action ${action}, got: ${result.reason}`
+    );
+    assert.ok(
+      result.reason.includes("lib/delivery"),
+      `reason for ${command} must name the enforcing module, got: ${result.reason}`
+    );
+    assert.notEqual(result.reason.trim().toLowerCase(), "not allowed", `${command} must not be a bare refusal`);
+    assert.equal(event.input.command, command, "the guard must not rewrite event.input");
+  }
+});
+
+test("S6: permitted delivery commands pass through untouched (no block, input not mutated)", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const commands = [
+    'git commit -m "fix: keep the guard honest"',
+    "git commit -m msg",
+    "git push -u origin night/item-1",
+    "git push origin night/item-1",
+    "gh pr create --base master --head night/item-1 --title t --body b",
+  ];
+  for (const command of commands) {
+    const { result, event } = await runBashGuard(fake, command);
+    assert.equal(result, undefined, `${command} must not block`);
+    assert.deepEqual(event.input, { command }, `${command} must pass through with event.input untouched`);
+  }
+});
+
+test("S6: an empty, missing or unparsed command does not block and does not throw", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const bashInputs = ["", "   ", "ls -la", "node --test", symbolCommand()];
+  for (const input of bashInputs) {
+    const { result } = callToolCallEvent(fake, "bash", input);
+    assert.equal(result, undefined, `unparsed bash input must not block: ${describeInput(input)}`);
+  }
+  // Known limitation, pinned so the README cannot claim more than this: the matcher
+  // parses a single command line, so a chained or wrapped form is not detected.
+  for (const command of ["cd /tmp && git merge origin/master", 'sh -c "gh pr merge 42"']) {
+    const { result } = await runBashGuard(fake, command);
+    assert.equal(result, undefined, `unparsed compound command is not enforced by the guard: ${command}`);
+  }
+  // Non-bash tools and events without input must not reach the matcher or throw.
+  for (const [toolName, input] of [
+    ["read", { path: "/tmp/x" }],
+    ["write", { path: "/tmp/x", content: "git merge main" }],
+    [undefined, undefined],
+  ]) {
+    const { result } = callToolCallEvent(fake, toolName, input);
+    assert.equal(result, undefined, `non-bash tool call must not block: ${String(toolName)}`);
+  }
+});
+
+function symbolCommand() {
+  // A non-string command exercises the defensive path of the matcher: it must pass,
+  // never throw out of the tool_call handler.
+  return { toString: () => "git merge origin/master" };
+}
+
+function describeInput(input) {
+  return typeof input === "string" ? JSON.stringify(input) : Object.prototype.toString.call(input);
+}
+
+function assertUpdateShape(update, resultDetails) {
+  assert.equal(typeof update, "object", "onUpdate must receive a single object argument");
+  assert.ok(Array.isArray(update.content), "update must carry a content array");
+  assert.ok(update.content.length >= 1, "update must carry at least one content block");
+  assert.equal(update.content[0].type, "text", "first content block must be text");
+  assert.ok(
+    typeof update.content[0].text === "string" && update.content[0].text.length > 0,
+    "first content block must have non-empty text"
+  );
+  assert.equal(typeof update.details, typeof resultDetails, "update details must have the same type as the result details");
+}
+
+test("night_shift_next and night_shift_finish call onUpdate with the real object shape", async () => {
   const { pi, tools } = createFakePi({ withRegisterCommand: true });
   register(pi);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-onupdate-"));
@@ -323,11 +466,13 @@ test("night_shift_next and night_shift_finish call onUpdate with non-empty text"
       "call-onupdate-n",
       { queueDir, ownerSessionId: "sess-U" },
       undefined,
-      (text) => nextUpdates.push(text)
+      (update) => nextUpdates.push(update)
     );
     assert.equal(nextRes.isError, undefined);
     assert.ok(nextUpdates.length >= 1, "night_shift_next must call onUpdate");
-    assert.ok(nextUpdates.every((t) => typeof t === "string" && t.length > 0));
+    for (const update of nextUpdates) {
+      assertUpdateShape(update, nextRes.details);
+    }
 
     await advanceRecord({ queueDir, id: "item-u", event: "START" });
     const finishUpdates = [];
@@ -335,11 +480,138 @@ test("night_shift_next and night_shift_finish call onUpdate with non-empty text"
       "call-onupdate-f",
       { queueDir, id: "item-u", outcome: "completed", commitSha: "deadbeef" },
       undefined,
-      (text) => finishUpdates.push(text)
+      (update) => finishUpdates.push(update)
     );
     assert.equal(finishRes.isError, undefined);
     assert.ok(finishUpdates.length >= 1, "night_shift_finish must call onUpdate");
-    assert.ok(finishUpdates.every((t) => typeof t === "string" && t.length > 0));
+    for (const update of finishUpdates) {
+      assertUpdateShape(update, finishRes.details);
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+async function setupFinishScenario() {
+  const { pi, tools, sentMessages } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-fwd-"));
+  const queueDir = path.join(root, "queue");
+  await fs.mkdir(queueDir, { recursive: true });
+  return { pi, tools, sentMessages, root, queueDir };
+}
+
+function assertSteerMessageShape(sent) {
+  assert.ok(Array.isArray(sent), "sendMessage must be called with two arguments (message, options)");
+  assert.equal(sent.length, 2, "sendMessage must take exactly two arguments");
+  const [message, options] = sent;
+  assert.equal(message.customType, "night-shift-loop");
+  assert.equal(typeof message.content, "string");
+  assert.ok(message.content.length > 0);
+  assert.equal(message.display, true);
+  assert.equal(typeof message.details, "object");
+  assert.equal(options.deliverAs, "steer");
+  assert.equal(options.triggerTurn, true);
+  assert.equal(typeof message.text, "undefined", "the first argument has no text key");
+}
+
+test("S2: night_shift_finish sends a two-argument steer message naming night_shift_next for a non-terminal outcome", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S2", updatedAt: new Date().toISOString() });
+    await tools.get("night_shift_enqueue").execute(
+      "call-fwd-e",
+      { queueDir, id: "item-s2", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    await tools.get("night_shift_next").execute(
+      "call-fwd-n",
+      { queueDir, ownerSessionId: "sess-S2" },
+      undefined,
+      undefined,
+      {}
+    );
+
+    const finishRes = await tools.get("night_shift_finish").execute(
+      "call-fwd-f",
+      { queueDir, id: "item-s2", outcome: "blocked", reason: "needs-human-input" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(finishRes.isError, undefined);
+    assert.equal(sentMessages.length, 1, "exactly one steer message must be sent");
+    assertSteerMessageShape(sentMessages[0]);
+    assert.match(sentMessages[0][0].content, /night_shift_next/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: night_shift_finish sends no steer message when the outcome is completed (terminal)", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S3", updatedAt: new Date().toISOString() });
+    await tools.get("night_shift_enqueue").execute(
+      "call-fwd-e2",
+      { queueDir, id: "item-s3", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    await tools.get("night_shift_next").execute(
+      "call-fwd-n2",
+      { queueDir, ownerSessionId: "sess-S3" },
+      undefined,
+      undefined,
+      {}
+    );
+    await advanceRecord({ queueDir, id: "item-s3", event: "START" });
+
+    const finishRes = await tools.get("night_shift_finish").execute(
+      "call-fwd-f2",
+      { queueDir, id: "item-s3", outcome: "completed", commitSha: "abc456" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(finishRes.isError, undefined);
+    assert.equal(sentMessages.length, 0, "no steer message for a completed (terminal) outcome");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: night_shift_finish sends no steer message when night mode is off", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await writeNightMode({ queueDir, mode: "off", ownerSessionId: "sess-S3off", updatedAt: new Date().toISOString() });
+    await tools.get("night_shift_enqueue").execute(
+      "call-fwd-e3",
+      { queueDir, id: "item-s3off", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    await tools.get("night_shift_claim").execute(
+      "call-fwd-c3",
+      { queueDir, id: "item-s3off", ownerSessionId: "sess-S3off" },
+      undefined,
+      undefined,
+      {}
+    );
+
+    const finishRes = await tools.get("night_shift_finish").execute(
+      "call-fwd-f3",
+      { queueDir, id: "item-s3off", outcome: "blocked", reason: "needs-human-input" },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(finishRes.isError, undefined);
+    assert.equal(sentMessages.length, 0, "no steer message when night mode is off");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -539,3 +811,237 @@ test("F3: /nightmode command without ownerSessionId or env returns an error and 
 });
 
 
+
+// --- T3/S4: structured output (outputSchema + structuredContent) --------------
+// Contract (extensions.md:2316-2322): a tool that declares `outputSchema` must
+// return a matching `structuredContent`; the model still receives `content`,
+// programmatic callers (codemode scripts) receive `structuredContent`. A
+// failure that still carries data uses `isError: true` with `structuredContent`.
+
+const STRUCTURED_TOOL_NAMES = ["night_shift_list", "night_shift_next", "night_shift_finish", "night_shift_report"];
+
+test("S4: the four data-returning tools declare an outputSchema and the other six do not", () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  for (const name of EXPECTED_TOOL_NAMES) {
+    const tool = tools.get(name);
+    if (STRUCTURED_TOOL_NAMES.includes(name)) {
+      assert.ok(tool.outputSchema, `${name} must declare outputSchema`);
+      assert.equal(tool.outputSchema.type, "object");
+      assert.equal(typeof tool.outputSchema.properties, "object", `${name} outputSchema must describe the details object`);
+    } else {
+      assert.equal(tool.outputSchema, undefined, `${name} is out of S4 scope and must not declare outputSchema`);
+    }
+  }
+});
+
+test("S4: a real execution of each structured tool returns structuredContent matching its outputSchema", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const callTool = (name, params) => tools.get(name).execute(`call-s4-${name}`, params, undefined, undefined, {});
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s4-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s4", updatedAt: new Date().toISOString() });
+    await callTool("night_shift_enqueue", { queueDir, id: "item-s4", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 });
+
+    const assertMatchesSchema = (name, result) => {
+      assert.ok(Array.isArray(result.content), `${name}: content must stay present for the model`);
+      assert.equal(typeof result.content[0].text, "string");
+      assert.ok(result.structuredContent, `${name} must return structuredContent`);
+      assert.equal(result.structuredContent.error, undefined, `${name} success result carries no error`);
+      const schema = tools.get(name).outputSchema;
+      for (const key of schema.required ?? []) {
+        assert.ok(key in result.structuredContent, `${name} structuredContent must contain required key ${JSON.stringify(key)}`);
+      }
+      assert.deepEqual(result.structuredContent, result.details, `${name}: structuredContent must be the same data as details`);
+    };
+
+    const listed = await callTool("night_shift_list", { queueDir });
+    assert.equal(listed.isError, undefined);
+    assertMatchesSchema("night_shift_list", listed);
+    assert.equal(listed.structuredContent.count, 1);
+    assert.equal(listed.structuredContent.items[0].id, "item-s4");
+
+    const next1 = await callTool("night_shift_next", { queueDir, ownerSessionId: "sess-s4" });
+    assert.equal(next1.isError, undefined);
+    assertMatchesSchema("night_shift_next", next1);
+    assert.equal(next1.structuredContent.item.id, "item-s4");
+    assert.equal(typeof next1.structuredContent.brief.preamble, "string");
+
+    await advanceRecord({ queueDir, id: "item-s4", event: "START" });
+    const finish = await callTool("night_shift_finish", { queueDir, id: "item-s4", outcome: "completed", commitSha: "cafe01", ownerSessionId: "sess-s4" });
+    assert.equal(finish.isError, undefined);
+    assertMatchesSchema("night_shift_finish", finish);
+    assert.equal(finish.structuredContent.record.state, "done");
+
+    // night_shift_next with nothing left: item null plus a stable reason must
+    // remain expressible in the schema.
+    const next2 = await callTool("night_shift_next", { queueDir, ownerSessionId: "sess-s4" });
+    assert.equal(next2.isError, undefined);
+    assertMatchesSchema("night_shift_next", next2);
+    assert.equal(next2.structuredContent.item, null);
+    assert.equal(next2.structuredContent.reason, "queue-empty");
+
+    const report = await callTool("night_shift_report", {
+      runId: "s4-run",
+      startedAt: "2026-12-04T00:00:00Z",
+      finishedAt: "2026-12-04T01:00:00Z",
+      items: [{ id: "item-s4", state: "done", objective: "o", riskLine: "Risk: none", verification: { status: "PASS", commitSha: "cafe01", method: "manual" } }],
+    });
+    assert.equal(report.isError, undefined);
+    assertMatchesSchema("night_shift_report", report);
+    assert.match(report.structuredContent.report, /# Morning report — s4-run/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S4: isError results keep working and carry structuredContent with the error fields", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s4err-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await fs.mkdir(queueDir, { recursive: true });
+    // night_shift_next without an ownerSessionId and without PI_SESSION_ID fails.
+    const prev = process.env.PI_SESSION_ID;
+    delete process.env.PI_SESSION_ID;
+    try {
+      const res = await tools.get("night_shift_next").execute("call-s4-err", { queueDir }, undefined, undefined, {});
+      assert.equal(res.isError, true);
+      assert.equal(typeof res.content[0].text, "string", "the model still receives content on failure");
+      assert.ok(res.structuredContent, "fail(...) must carry structuredContent so scripts still get the data");
+      assert.equal(res.structuredContent.error, "Error");
+      assert.match(res.structuredContent.message, /ownerSessionId/);
+      assert.deepEqual(res.structuredContent, res.details);
+    } finally {
+      if (prev === undefined) delete process.env.PI_SESSION_ID;
+      else process.env.PI_SESSION_ID = prev;
+    }
+    // A queue failure on night_shift_list (corrupt record file) also carries structuredContent.
+    await fs.writeFile(path.join(queueDir, "broken.json"), "{ not json", "utf8");
+    const listErr = await tools.get("night_shift_list").execute("call-s4-lerr", { queueDir }, undefined, undefined, {});
+    assert.equal(listErr.isError, true);
+    assert.ok(listErr.structuredContent.error, "list fail(...) must carry structuredContent.error");
+    assert.equal(typeof listErr.structuredContent.message, "string");
+    assert.deepEqual(listErr.structuredContent, listErr.details);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+// --- T3/S5: truncation of large text results ---------------------------------
+// Contract (extensions.md:2475-2508): truncate with the documented limits
+// (50KB / 2000 lines); when truncated, the text says where the full output was
+// written. The Pi helpers are unreachable here (virtual Pi-loader module), so
+// lib/truncate/ mirrors the documented contract; these tests pin the behavior
+// the tools must have regardless of where the helpers live.
+
+test("S5: night_shift_list truncates a huge listing and names the full-output file", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s5list-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    // ~2600 items x ~90 bytes each > 50KB and > 2000 lines.
+    for (let i = 0; i < 2600; i++) {
+      await tools.get("night_shift_enqueue").execute(
+        `call-s5-e-${i}`,
+        { queueDir, id: `item-${String(i).padStart(5, "0")}`, repositoryPath: "/tmp/r", objective: `objective ${i} `.repeat(6), tokenBudget: 1000 },
+        undefined,
+        undefined,
+        {}
+      );
+    }
+    const res = await tools.get("night_shift_list").execute("call-s5-l", { queueDir }, undefined, undefined, {});
+    assert.equal(res.isError, undefined);
+    const text = res.content[0].text;
+    assert.ok(text.length < 60 * 1024, `truncated text must stay near the 50KB limit, got ${text.length}`);
+    assert.match(text, /\[Output truncated: \d+ of 2600 lines/);
+    assert.match(text, /Full output saved to: (.+\.txt)\]/);
+    const m = text.match(/Full output saved to: (.+\.txt)\]/);
+    const full = await fs.readFile(m[1], "utf8");
+    assert.ok(full.includes("item-02599"), "the full-output file carries the complete listing");
+    assert.ok(full.length > text.length);
+    // The structured data is not truncated away: count is still exact.
+    assert.equal(res.structuredContent.count, 2600);
+    assert.equal(res.details.truncation.truncated, true);
+    assert.equal(res.details.fullOutputPath, m[1]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S5: night_shift_report truncates a huge report and names the full-output file", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s5rep-"));
+  try {
+    const items = Array.from({ length: 1200 }, (_, i) => ({
+      id: `item-${String(i).padStart(5, "0")}`,
+      state: "done",
+      objective: `objective ${i} `.repeat(10),
+      repositoryPath: "/tmp/r",
+      branch: "night-shift/x",
+      prUrl: "https://example.com/pr/1",
+      riskLine: "Risk: none",
+      verification: { status: "PASS", commitSha: "abc", method: "manual" },
+      decisions: [{ id: "D1", question: "q?", decision: "d", rationale: "r ".repeat(20), alternativesConsidered: ["a", "b"], retractableVia: "git revert" }],
+      humanActionsNeeded: ["merge the PR", "watch CI"],
+    }));
+    const res = await tools.get("night_shift_report").execute(
+      "call-s5-r",
+      { runId: "s5-run", startedAt: "2026-12-04T00:00:00Z", finishedAt: "2026-12-04T01:00:00Z", items },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.equal(res.isError, undefined);
+    const text = res.content[0].text;
+    assert.match(text, /\[Output truncated: \d+ of \d+ lines/);
+    assert.match(text, /Full output saved to: (.+\.txt)\]/);
+    const m = text.match(/Full output saved to: (.+\.txt)\]/);
+    const full = await fs.readFile(m[1], "utf8");
+    assert.ok(full.includes("item-01199"), "the full-output file carries the complete report");
+    assert.equal(res.structuredContent.itemCount, 1200, "structured data is not truncated");
+    assert.equal(res.details.fullOutputPath, m[1]);
+    // The structured report text itself is complete; only the model-facing text is truncated.
+    assert.ok(res.structuredContent.report.includes("item-01199"));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S5: a small night_shift_list / night_shift_report is not truncated and writes no file", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-s5small-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await tools.get("night_shift_enqueue").execute(
+      "call-s5s-e",
+      { queueDir, id: "item-s5s", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+      undefined,
+      undefined,
+      {}
+    );
+    const listed = await tools.get("night_shift_list").execute("call-s5s-l", { queueDir }, undefined, undefined, {});
+    assert.equal(listed.isError, undefined);
+    assert.ok(!listed.content[0].text.includes("[Output truncated"));
+    assert.equal(listed.details.truncation, undefined, "no truncation record when nothing was truncated");
+    assert.equal(listed.details.fullOutputPath, undefined);
+
+    const report = await tools.get("night_shift_report").execute(
+      "call-s5s-r",
+      { runId: "s", startedAt: "2026-12-04T00:00:00Z", finishedAt: "2026-12-04T01:00:00Z", items: [{ id: "i", state: "queued" }] },
+      undefined,
+      undefined,
+      {}
+    );
+    assert.ok(!report.content[0].text.includes("[Output truncated"));
+    assert.equal(report.details.fullOutputPath, undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
