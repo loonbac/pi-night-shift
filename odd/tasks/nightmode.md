@@ -86,8 +86,12 @@ L4. Evidence, live run (Pi with `pi -ne --extension pi-agy-acp --extension exten
   state settled to `off`.
 - Both items ended `failed` at `git push`: the test repo has no `origin`. This is the environment,
   not night mode.
-- Not verified live: `/nightmode` output text (the TUI did not show the command's return string)
-  and a real GitHub remote with PR creation.
+- Fixed after the live run: `/nightmode` used to return its result string only, and the TUI did
+  not show it. The command handler now reports through `ctx.ui.notify(message, level)`
+  (`info` for ON, `warning` for OFF, `error` for the missing ownerSessionId), with the message
+  naming the mode and the queueDir, and still returns the same string. Verified by unit tests
+  in `extension.test.mjs` (fake ctx recording notify calls; the `{}` ctx path does not throw).
+  Not verified live: a real GitHub remote with PR creation.
 
 L5. Tracking close: all three tasks are done. Ready for review. Merge stays a human decision.
 
