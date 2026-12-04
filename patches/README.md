@@ -46,6 +46,27 @@ Los módulos de `parches-loon` y estos comparten `extensions/gentle-ai.ts`:
 El revert va al revés. El tercero (`night-messaging-consent-night-mode`) toca otro
 fichero y es independiente del orden.
 
+### Los dos módulos de `gentle-ai.ts` no son independientes en la práctica
+
+Comparten fichero, así que compartan también su diagnóstico y su orden de retirada,
+por mucho que los directorios estén separados:
+
+- `apply` o `revert` del nuestro se niega cuando el fichero instalado no es ni prístino
+  ni una salida conocida. Tras componerse, el md5 del fichero es el de la composición,
+  no el nuestro: quien reancles después tiene que nombrar ese estado, no adivinarlo.
+- `same-clone-worktree-fence` lo resuelve con un estado propio, `composed`, que exige
+  que cada cabeza de ancla ocurra una vez y que el marcador ocurra exactamente una vez
+  por edición. Salió de su lado, no del nuestro.
+- **Acoplamiento pendiente:** si algún día movemos nuestro punto de inserción a otra
+  línea, su detección de `composed` deja de dispararse y vuelve a un
+  `different-version` mudo. No se rompe nada, pero el diagnóstico pierde el nombre.
+  Se arregla avisando a la sesión que posee ese módulo y reanclando.
+
+Nuestro lado no detecta composición: nuestro `check` compara digests y no intenta
+distinguir «otro módulo escribió aquí» de «esta versión es otra». Es una asimetría
+consciente — el que se compone *encima* es quien puede permitirse nombrarlo, porque
+sabe cuál era el estado de debajo.
+
 ## Límite declarado
 
 Con el padre en `super-yolo` y el modo nocturno encendido:
