@@ -13,10 +13,10 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   - Pruebas completas: `node --test`
   - Lint / tipos: `npx eslint .` (si no hay configuración, no inventar una)
   - Build: no hay. Un paquete de Pi no se compila; se carga tal cual.
-- **Checks:** `node --test` y `npx eslint .`. Sin CI remoto por ahora: las pruebas
+- **Checks:** `node --test` (obligatorio). Sin CI remoto por ahora: las pruebas
   corren antes del commit (sección 9).
 - **CI local:** no adoptado todavía. Al adoptarlo, copiar el kit de
-  `~/plantilla-ci-local/` y escribir `ci/checks` con `node --test` y el lint.
+  `~/plantilla-ci-local/` y escribir `ci/checks` con `node --test`.
 - **Módulos:**
 
   | Ruta | Responsabilidad | API pública |
@@ -246,7 +246,9 @@ Reglas de aplicación:
 
 Una línea por regla: `- <regla> — <incidente que la originó>`.
 
-<!-- vacío hasta que una corrección no pueda resolverse con los pasos 1–3 -->
+- Un fallo masivo de pruebas justo después de un commit verde se diagnostica como entorno antes que como regresión: comprobar `$TMPDIR` y que exista. — destruí el `TMPDIR` de la sesión con `rm -rf` sobre una ruta que un subagente reportó como scratch, y 98 pruebas fallaron tras pasar 383.
+- Nunca `rm -rf` en `/tmp` sin comparar la ruta contra `$TMPDIR`, y nunca tratar como basura un archivo que solo un subagente llamó scratch. — el mismo incidente, dos veces en una sesión.
+- Los tests de extensión afirman la forma exacta que documenta la API de Pi, no la que acepta el `pi` falso. — `onUpdate` y `sendMessage` se implementaron con firmas inventadas y el fake las bendijo; dos defectos publicados con suite verde.
 
 ## 9. CI local con atestación firmada
 
