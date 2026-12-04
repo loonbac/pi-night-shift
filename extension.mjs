@@ -7,9 +7,8 @@ import { buildNightPreamble } from "./lib/preamble/public.mjs";
 import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
-import { runNightShift } from "./lib/runner/public.mjs";
 import { claimNextNightItem, finishNightItem } from "./lib/pump/public.mjs";
-import { setNightMode, createNightModeCheckpoint, normalizeQueueDir } from "./lib/nightmode/public.mjs";
+import { setNightMode, normalizeQueueDir } from "./lib/nightmode/public.mjs";
 
 // Outcomes finishNightItem records, derived from the queue's state vocabulary so
 // the schema and the pump agree without retyping the strings here. completed maps
@@ -472,12 +471,6 @@ export default function register(pi) {
           queueDir,
           action: params.action,
           ownerSessionId,
-          startRunner: () =>
-            runNightShift({
-              queueDir,
-              ownerSessionId,
-              shouldContinue: createNightModeCheckpoint(queueDir),
-            }),
         });
         const text =
           result.mode === "on"
@@ -512,12 +505,6 @@ export default function register(pi) {
           queueDir,
           action,
           ownerSessionId,
-          startRunner: () =>
-            runNightShift({
-              queueDir,
-              ownerSessionId,
-              shouldContinue: createNightModeCheckpoint(queueDir),
-            }),
         });
         return `Night mode ${result.mode}`;
       },

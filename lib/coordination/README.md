@@ -3,7 +3,7 @@
 Cross-bot messages go **only** through the existing Pi orchestrator session
 transport (`orchestrator_list` / `orchestrator_consult` / `orchestrator_send_message`);
 no ad-hoc channel (http, socket, file, ...) is accepted (S14). The module also
-asserts the runner stays on ODD's native topology: no parallel ledger, no parallel
+asserts a night run stays on ODD's native topology: no parallel ledger, no parallel
 task record format, no parallel verifier (S22).
 
 ## Public API (`public.mjs`)
