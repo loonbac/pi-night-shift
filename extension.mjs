@@ -700,20 +700,28 @@ export default function register(pi) {
           .map((action) => ({ value: action, label: action }));
         return items.length > 0 ? items : null;
       },
-      async handler(args, _ctx) {
+      async handler(args, ctx) {
         const tokens = typeof args === "string" ? args.trim().split(/\s+/) : [];
         const action = tokens[0];
         const queueDir = normalizeQueueDir(tokens[1] ?? DEFAULT_QUEUE_DIR);
         const ownerSessionId = resolveOwnerSessionId(undefined);
         if (ownerSessionId === null) {
-          return "night mode needs an ownerSessionId";
+          const message = "night mode needs an ownerSessionId";
+          if (typeof ctx?.ui?.notify === "function") {
+            ctx.ui.notify(message, "error");
+          }
+          return message;
         }
         const result = await setNightMode({
           queueDir,
           action,
           ownerSessionId,
         });
-        return `Night mode ${result.mode}`;
+        const message = `Night mode ${result.mode} (queue: ${queueDir})`;
+        if (typeof ctx?.ui?.notify === "function") {
+          ctx.ui.notify(message, result.mode === "on" ? "info" : "warning");
+        }
+        return message;
       },
     });
   }

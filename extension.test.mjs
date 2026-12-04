@@ -750,6 +750,99 @@ test("S2: /nightmode command handler turns night mode ON and OFF with the defaul
   }
 });
 
+test("S2: /nightmode command handler notifies through ctx.ui.notify with mode, queueDir and level", async () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  assert.ok(cmd, "/nightmode command must be registered");
+
+  const notifyCalls = [];
+  const fakeCtx = {
+    ui: {
+      notify(message, level) {
+        notifyCalls.push({ message, level });
+      },
+    },
+  };
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-notify-"));
+  const prev = process.env.PI_SESSION_ID;
+  process.env.PI_SESSION_ID = "cmd-notify-session";
+  try {
+    const queueDir = path.join(root, "queue");
+    const onOut = await cmd.handler(`on ${queueDir}`, fakeCtx);
+    assert.match(onOut, /on/);
+    assert.equal(notifyCalls.length, 1, "notify must be called exactly once for on");
+    assert.match(notifyCalls[0].message, /on/);
+    assert.ok(notifyCalls[0].message.includes(queueDir), "message must include the queueDir");
+    assert.equal(notifyCalls[0].level, "info");
+
+    const offOut = await cmd.handler(`off ${queueDir}`, fakeCtx);
+    assert.match(offOut, /off/);
+    assert.equal(notifyCalls.length, 2, "notify must be called exactly once for off");
+    assert.match(notifyCalls[1].message, /off/);
+    assert.ok(notifyCalls[1].message.includes(queueDir), "message must include the queueDir");
+    assert.equal(notifyCalls[1].level, "warning");
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S2: /nightmode command handler notifies the ownerSessionId error as level error and still returns the string", async () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  assert.ok(cmd, "/nightmode command must be registered");
+
+  const notifyCalls = [];
+  const fakeCtx = {
+    ui: {
+      notify(message, level) {
+        notifyCalls.push({ message, level });
+      },
+    },
+  };
+
+  const prev = process.env.PI_SESSION_ID;
+  delete process.env.PI_SESSION_ID;
+  try {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-notify-err-"));
+    const out = await cmd.handler(`on ${path.join(root, "queue")}`, fakeCtx);
+    assert.match(out, /ownerSessionId/);
+    assert.equal(notifyCalls.length, 1);
+    assert.match(notifyCalls[0].message, /ownerSessionId/);
+    assert.equal(notifyCalls[0].level, "error");
+    await fs.rm(root, { recursive: true, force: true });
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+  }
+});
+
+test("S2: /nightmode command handler does not throw when ctx is {} (no ui.notify available)", async () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  assert.ok(cmd, "/nightmode command must be registered");
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-noctx-"));
+  const prev = process.env.PI_SESSION_ID;
+  process.env.PI_SESSION_ID = "cmd-noctx-session";
+  try {
+    const queueDir = path.join(root, "queue");
+    const onOut = await cmd.handler(`on ${queueDir}`, {});
+    assert.match(onOut, /on/);
+    const offOut = await cmd.handler(`off ${queueDir}`, {});
+    assert.match(offOut, /off/);
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("F3: night_shift_nightmode without ownerSessionId and without env returns an error, writes nothing, and starts nothing", async () => {
   const { pi, tools } = createFakePi({ withRegisterCommand: true });
   register(pi);

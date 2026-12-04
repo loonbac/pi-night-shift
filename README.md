@@ -34,7 +34,9 @@ las alternativas descartadas. Todo lo demás de ODD queda intacto.
 ## El bucle nocturno
 
 El trabajo corre en la sesión de Pi que el humano ya abrió; la extensión no lanza ningún
-proceso. El modo noche se enciende con `/nightmode on` y se apaga con `/nightmode off`. Con
+proceso. El modo noche se enciende con `/nightmode on` y se apaga con `/nightmode off`; el
+comando confirma el modo resultante y la cola aplicada mediante una notificación en la TUI
+(`ctx.ui.notify`, nivel `info` para ON y `warning` para OFF). Con
 el modo activo, la sesión recorre la cola con pasos explícitos:
 
 1. `night_shift_next` — reclama el único ítem que esta sesión ahora posee y devuelve su brief.
