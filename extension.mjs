@@ -692,11 +692,33 @@ export default function register(pi, options = {}) {
   // S6/S12: the delivery guards run on every bash tool call, not only inside
   // deliverWorkUnit. The handler judges and never rewrites: it returns the
   // documented { block: true, reason } (extensions.md:971-1010) or nothing at all.
-  pi.on("tool_call", (event) => {
+  // S3: when the command is a forbidden delivery action, the guard asks the human
+  // through ctx.ui.confirm (docs/extensions.md:2845) and only a live "yes" lets
+  // the command run. Fail-safe: without an interactive UI (ctx.hasUI !== true,
+  // e.g. print/JSON mode or a child agent) the port reports "unavailable" and the
+  // command stays blocked exactly as before. The grant is never inferred from the
+  // model's text, the session mode, or an environment variable.
+  pi.on("tool_call", async (event, ctx) => {
     if (event?.toolName !== "bash") {
       return undefined;
     }
-    return guardBashDeliveryCommand(event.input?.command);
+    const command = event.input?.command;
+    const confirm = async () => {
+      if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
+        return "unavailable";
+      }
+      // confirm() resolves false on timeout (docs/extensions.md:2876-2879), which
+      // maps to "denied" below and therefore blocks; a throw propagates to the
+      // guard, which turns it into a block naming the error.
+      const answer = await ctx.ui.confirm(
+        "Allow delivery action?",
+        `The model wants to run a forbidden delivery action:\n\n${command}\n\nAllow this exact command to run?`
+      );
+      return answer === true ? "granted" : "denied";
+    };
+    // The guard returns a Promise when the confirm port is supplied, so the
+    // await is mandatory: Pi must receive the resolved verdict, not a Promise.
+    return await guardBashDeliveryCommand(command, { confirm });
   });
 
   // S3: autonomous ODD by default. When night mode is on (the default when

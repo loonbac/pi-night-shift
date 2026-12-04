@@ -320,15 +320,18 @@ test("end-to-end Pi tool execution across queue, eligibility, plan, verify_close
 // returns { block: true, reason?: string } to block or nothing at all to let the
 // call run untouched.
 
-function callToolCallEvent(fake, toolName, input) {
+async function callToolCallEvent(fake, toolName, input, ctx = {}) {
   const handler = (fake.handlers.get("tool_call") ?? [])[0];
   assert.equal(typeof handler, "function", 'register(pi) must subscribe one handler with pi.on("tool_call", ...)');
   const event = { type: "tool_call", toolName, toolCallId: "call-guard", input };
-  return { event, result: handler(event, {}) };
+  // T2/S3: the handler is async and awaits the guard internally, so callers
+  // await its resolved verdict instead of receiving a Promise.
+  const result = await handler(event, ctx);
+  return { event, result };
 }
 
-function runBashGuard(fake, command) {
-  const { event, result } = callToolCallEvent(fake, "bash", { command });
+async function runBashGuard(fake, command, ctx) {
+  const { event, result } = await callToolCallEvent(fake, "bash", { command }, ctx);
   return { event, result };
 }
 
@@ -1406,4 +1409,140 @@ test("S3: before_agent_start is skipped in a child agent (GENTLE_PI_AGENTS_CHILD
     else process.env.GENTLE_PI_AGENTS_CHILD = prev;
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+// --- T2/S3: the tool_call handler wires the { confirm } port to ctx.ui.confirm -
+// Contract (docs/extensions.md:2845, 1176-1177, 2876-2879): ctx.hasUI is true in
+// TUI/RPC and false in print/JSON mode; await ctx.ui.confirm(title, message) is a
+// boolean answered by the human and resolving false on timeout. Fail-safe: without
+// an interactive UI the port reports "unavailable" and the command stays blocked.
+
+const FORBIDDEN_COMMAND = "gh pr merge 42 --merge";
+
+function createConfirmCtx(answer) {
+  const calls = [];
+  const ctx = {
+    hasUI: true,
+    ui: {
+      async confirm(title, message) {
+        calls.push({ title, message });
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+    },
+  };
+  return { ctx, calls };
+}
+
+test("S3: a forbidden command with UI answering true returns undefined (not a block) and shows the exact command text", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const { ctx, calls } = createConfirmCtx(true);
+  const { result } = await runBashGuard(fake, FORBIDDEN_COMMAND, ctx);
+  assert.equal(result, undefined, "a human grant must let the command through");
+  assert.equal(calls.length, 1, "the confirm port must be asked exactly once");
+  assert.equal(typeof calls[0].title, "string");
+  assert.ok(calls[0].title.length > 0, "the confirm title must be a short stable string");
+  assert.ok(
+    calls[0].message.includes(FORBIDDEN_COMMAND),
+    `the confirm message must show the exact refused command, got: ${JSON.stringify(calls[0].message)}`
+  );
+});
+
+test("S3: a forbidden command with UI answering false blocks with { block: true, reason }", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const { ctx, calls } = createConfirmCtx(false);
+  const { result } = await runBashGuard(fake, FORBIDDEN_COMMAND, ctx);
+  assert.notEqual(result, undefined);
+  assert.equal(result.block, true);
+  assert.equal(typeof result.reason, "string");
+  assert.ok(result.reason.includes("lib/delivery"), `reason must name the enforcing module, got: ${result.reason}`);
+  assert.ok(result.reason.includes("refused"), `a human refusal must be named in the reason, got: ${result.reason}`);
+  assert.equal(calls.length, 1);
+});
+
+test("S3: a forbidden command with hasUI false blocks and never calls ctx.ui.confirm", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const { ctx, calls } = createConfirmCtx(true);
+  ctx.hasUI = false;
+  const { result } = await runBashGuard(fake, FORBIDDEN_COMMAND, ctx);
+  assert.notEqual(result, undefined);
+  assert.equal(result.block, true);
+  assert.equal(typeof result.reason, "string");
+  assert.ok(result.reason.includes("lib/delivery"), `reason must name the enforcing module, got: ${result.reason}`);
+  assert.ok(
+    result.reason.includes("No interactive UI was available"),
+    `the fail-safe must be named in the reason, got: ${result.reason}`
+  );
+  assert.equal(calls.length, 0, "without hasUI the confirm UI must never be called");
+});
+
+test("S3: a forbidden command with ctx absent entirely blocks without crashing", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const handler = fake.handlers.get("tool_call")[0];
+  const event = { type: "tool_call", toolName: "bash", toolCallId: "call-guard", input: { command: FORBIDDEN_COMMAND } };
+  const result = await handler(event, undefined);
+  assert.notEqual(result, undefined);
+  assert.equal(result.block, true);
+  assert.equal(typeof result.reason, "string");
+  assert.ok(result.reason.includes("lib/delivery"), `reason must name the enforcing module, got: ${result.reason}`);
+});
+
+test("S3: a forbidden command with hasUI true but no ui.confirm function blocks without calling anything", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const { result } = await runBashGuard(fake, FORBIDDEN_COMMAND, { hasUI: true, ui: {} });
+  assert.notEqual(result, undefined);
+  assert.equal(result.block, true);
+  assert.ok(result.reason.includes("No interactive UI was available"), `got: ${result.reason}`);
+});
+
+test("S3: a harmless command with hasUI true returns undefined and never calls ui.confirm", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const { ctx, calls } = createConfirmCtx(true);
+  const { result } = await runBashGuard(fake, "ls", ctx);
+  assert.equal(result, undefined, "a non-delivery command must never be blocked");
+  assert.equal(calls.length, 0, "the port is only called for a forbidden action, so no prompt may appear");
+});
+
+test("S3: a ui.confirm that throws still blocks and the reason mentions the error", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const { ctx, calls } = createConfirmCtx(new Error("dialog exploded"));
+  const { result } = await runBashGuard(fake, FORBIDDEN_COMMAND, ctx);
+  assert.notEqual(result, undefined);
+  assert.equal(result.block, true);
+  assert.ok(result.reason.includes("lib/delivery"), `reason must name the enforcing module, got: ${result.reason}`);
+  assert.ok(
+    result.reason.includes("dialog exploded"),
+    `the confirm error must appear in the reason, got: ${result.reason}`
+  );
+  assert.equal(calls.length, 1);
+});
+
+test("S3: the tool_call handler resolves to a plain object or undefined, not a Promise", async () => {
+  const fake = createFakePi({ withRegisterCommand: true });
+  register(fake.pi);
+  const handler = fake.handlers.get("tool_call")[0];
+  const forbidden = await handler(
+    { type: "tool_call", toolName: "bash", toolCallId: "c1", input: { command: FORBIDDEN_COMMAND } },
+    { hasUI: false }
+  );
+  assert.ok(!(forbidden instanceof Promise), "a blocked verdict must be a plain object, not a Promise");
+  assert.equal(typeof forbidden, "object");
+  assert.equal(forbidden.block, true);
+  const allowed = await handler(
+    { type: "tool_call", toolName: "bash", toolCallId: "c2", input: { command: "ls" } },
+    { hasUI: true, ui: { async confirm() { return true; } } }
+  );
+  assert.equal(allowed, undefined, "a granted or harmless command must resolve to undefined");
+  const other = await handler(
+    { type: "tool_call", toolName: "read", toolCallId: "c3", input: { path: "/tmp/x" } },
+    {}
+  );
+  assert.equal(other, undefined, "non-bash tool calls must resolve to undefined");
 });
