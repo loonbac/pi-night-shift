@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import register from "./extension.mjs";
 import { writeNightMode } from "./lib/nightmode/public.mjs";
+import { buildAutonomousOddPrompt } from "./lib/preamble/public.mjs";
 import { advanceRecord } from "./lib/queue/public.mjs";
 
 const EXPECTED_TOOL_NAMES = [
@@ -905,6 +906,200 @@ test("F3: /nightmode command without ownerSessionId or env returns an error and 
 
 
 
+// --- ownerSessionId resolution from ctx.sessionManager.getSessionId() --------
+// resolveOwnerSessionId order: explicit param > ctx.sessionManager.getSessionId()
+// > PI_SESSION_ID env > null. Each entry point must pass its ctx so a real Pi
+// session resolves without an explicit parameter or env var.
+
+function createCtxWithSessionId(sessionId) {
+  return {
+    sessionManager: {
+      getSessionId() {
+        return sessionId;
+      },
+    },
+  };
+}
+
+async function withPiSessionIdUnset(fn) {
+  const prev = process.env.PI_SESSION_ID;
+  delete process.env.PI_SESSION_ID;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+  }
+}
+
+test("F-ctx: /nightmode on resolves ownerSessionId from ctx.sessionManager.getSessionId() when PI_SESSION_ID is unset", async () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-cmd-"));
+  await withPiSessionIdUnset(async () => {
+    try {
+      const queueDir = path.join(root, "queue");
+      const out = await cmd.handler(`on ${queueDir}`, createCtxWithSessionId("ctx-cmd-session"));
+      assert.match(out, /on/);
+      const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+      assert.equal(parsed.mode, "on");
+      assert.equal(parsed.ownerSessionId, "ctx-cmd-session");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("F-ctx: /nightmode on fails with 'night mode needs an ownerSessionId' and writes nothing when param, ctx and env are all absent", async () => {
+  const { pi, commands } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const cmd = commands.get("nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-cmd-err-"));
+  await withPiSessionIdUnset(async () => {
+    try {
+      const queueDir = path.join(root, "queue");
+      const out = await cmd.handler(`on ${queueDir}`, {});
+      assert.match(out, /night mode needs an ownerSessionId/);
+      await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("F-ctx: night_shift_nightmode resolves ownerSessionId from ctx.sessionManager.getSessionId() when the param is omitted and PI_SESSION_ID is unset", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-tool-"));
+  await withPiSessionIdUnset(async () => {
+    try {
+      const queueDir = path.join(root, "queue");
+      const res = await tool.execute("call-fctx-on", { action: "on", queueDir }, undefined, undefined, createCtxWithSessionId("ctx-tool-session"));
+      assert.equal(res.isError, undefined);
+      assert.equal(res.details.mode, "on");
+      const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+      assert.equal(parsed.mode, "on");
+      assert.equal(parsed.ownerSessionId, "ctx-tool-session");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("F-ctx: night_shift_nightmode fails with 'night mode needs an ownerSessionId' and writes nothing when all three sources are absent", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-tool-err-"));
+  await withPiSessionIdUnset(async () => {
+    try {
+      const queueDir = path.join(root, "queue");
+      const res = await tool.execute("call-fctx-err", { action: "on", queueDir }, undefined, undefined, {});
+      assert.equal(res.isError, true);
+      assert.match(res.details.message, /night mode needs an ownerSessionId/);
+      await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("F-ctx: ownerSessionId resolution precedence is explicit param > ctx.sessionManager > PI_SESSION_ID", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const tool = tools.get("night_shift_nightmode");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-prec-"));
+  const prev = process.env.PI_SESSION_ID;
+  process.env.PI_SESSION_ID = "env-session";
+  try {
+    // Param beats ctx and env.
+    let queueDir = path.join(root, "queue-param");
+    let res = await tool.execute(
+      "call-prec-1",
+      { action: "on", queueDir, ownerSessionId: "param-session" },
+      undefined,
+      undefined,
+      createCtxWithSessionId("ctx-session")
+    );
+    assert.equal(res.isError, undefined);
+    let parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+    assert.equal(parsed.ownerSessionId, "param-session");
+
+    // ctx beats env when the param is omitted.
+    queueDir = path.join(root, "queue-ctx");
+    res = await tool.execute("call-prec-2", { action: "on", queueDir }, undefined, undefined, createCtxWithSessionId("ctx-session"));
+    assert.equal(res.isError, undefined);
+    parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+    assert.equal(parsed.ownerSessionId, "ctx-session");
+
+    // Env is used when neither param nor ctx provides one.
+    queueDir = path.join(root, "queue-env");
+    res = await tool.execute("call-prec-3", { action: "on", queueDir }, undefined, undefined, {});
+    assert.equal(res.isError, undefined);
+    parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
+    assert.equal(parsed.ownerSessionId, "env-session");
+  } finally {
+    if (prev === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prev;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("F-ctx: night_shift_next resolves ownerSessionId from ctx.sessionManager.getSessionId() when the param is omitted and PI_SESSION_ID is unset", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-next-"));
+  await withPiSessionIdUnset(async () => {
+    try {
+      const queueDir = path.join(root, "queue");
+      await writeNightMode({ queueDir, mode: "on", ownerSessionId: "setup-sess", updatedAt: new Date().toISOString() });
+      await tools.get("night_shift_enqueue").execute(
+        "call-fctx-next-e",
+        { queueDir, id: "item-ctx", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+        undefined,
+        undefined,
+        {}
+      );
+      const res = await tools.get("night_shift_next").execute("call-fctx-next", { queueDir }, undefined, undefined, createCtxWithSessionId("ctx-next-session"));
+      assert.equal(res.isError, undefined);
+      assert.equal(res.details.item.state, "claimed");
+      assert.equal(res.details.item.ownerSessionId, "ctx-next-session");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("F-ctx: night_shift_next fails with 'claiming an item needs an ownerSessionId' and claims nothing when all three sources are absent", async () => {
+  const { pi, tools } = createFakePi({ withRegisterCommand: true });
+  register(pi);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-next-err-"));
+  await withPiSessionIdUnset(async () => {
+    try {
+      const queueDir = path.join(root, "queue");
+      await writeNightMode({ queueDir, mode: "on", ownerSessionId: "setup-sess", updatedAt: new Date().toISOString() });
+      await tools.get("night_shift_enqueue").execute(
+        "call-fctx-next-err-e",
+        { queueDir, id: "item-ctx-err", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
+        undefined,
+        undefined,
+        {}
+      );
+      const res = await tools.get("night_shift_next").execute("call-fctx-next-err", { queueDir }, undefined, undefined, {});
+      assert.equal(res.isError, true);
+      assert.match(res.details.message, /claiming an item needs an ownerSessionId/);
+      // Nothing was claimed: the item is still queued.
+      const record = JSON.parse(await fs.readFile(path.join(queueDir, "item-ctx-err.json"), "utf8"));
+      assert.equal(record.state, "queued");
+      assert.equal(record.ownerSessionId, null);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // --- T3/S4: structured output (outputSchema + structuredContent) --------------
 // Contract (extensions.md:2316-2322): a tool that declares `outputSchema` must
 // return a matching `structuredContent`; the model still receives `content`,
@@ -1135,6 +1330,80 @@ test("S5: a small night_shift_list / night_shift_report is not truncated and wri
     assert.ok(!report.content[0].text.includes("[Output truncated"));
     assert.equal(report.details.fullOutputPath, undefined);
   } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start appends the autonomous prompt as a string when night mode is on", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-on-"));
+  const prevChild = process.env.GENTLE_PI_AGENTS_CHILD;
+  delete process.env.GENTLE_PI_AGENTS_CHILD;
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s3-on", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handlers.get("before_agent_start")[0](event);
+    assert.equal(typeof event.systemPromptOptions.appendSystemPrompt, "string");
+    assert.ok(event.systemPromptOptions.appendSystemPrompt.includes(buildAutonomousOddPrompt().replace(/^\n+/, "")));
+  } finally {
+    if (prevChild !== undefined) process.env.GENTLE_PI_AGENTS_CHILD = prevChild;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start is idempotent: the prompt appears exactly once after two calls", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-idem-"));
+  const prevChild = process.env.GENTLE_PI_AGENTS_CHILD;
+  delete process.env.GENTLE_PI_AGENTS_CHILD;
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s3-idem", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    const handler = handlers.get("before_agent_start")[0];
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handler(event);
+    await handler(event);
+    const block = buildAutonomousOddPrompt().replace(/^\n+/, "");
+    assert.equal(event.systemPromptOptions.appendSystemPrompt.split(block).length - 1, 1);
+  } finally {
+    if (prevChild !== undefined) process.env.GENTLE_PI_AGENTS_CHILD = prevChild;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start leaves the prompt untouched when night mode is off", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-off-"));
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "off", ownerSessionId: "sess-s3-off", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handlers.get("before_agent_start")[0](event);
+    assert.equal(event.systemPromptOptions.appendSystemPrompt, "");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: before_agent_start is skipped in a child agent (GENTLE_PI_AGENTS_CHILD=1)", async () => {
+  const { pi, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "botify-s3-child-"));
+  const prev = process.env.GENTLE_PI_AGENTS_CHILD;
+  try {
+    const queueDir = path.join(root, "queue");
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-s3-child", updatedAt: new Date().toISOString() });
+    register(pi, { queueDir });
+    process.env.GENTLE_PI_AGENTS_CHILD = "1";
+    const event = { systemPromptOptions: { appendSystemPrompt: "" } };
+    await handlers.get("before_agent_start")[0](event);
+    assert.equal(event.systemPromptOptions.appendSystemPrompt, "");
+  } finally {
+    if (prev === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
+    else process.env.GENTLE_PI_AGENTS_CHILD = prev;
     await fs.rm(root, { recursive: true, force: true });
   }
 });

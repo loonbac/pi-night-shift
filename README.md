@@ -1,4 +1,13 @@
-# pi-night-shift
+# gentle-pi-botify
+
+## Modo autónomo (ON por defecto)
+
+El modo autónomo está **ON por defecto**: inyecta la regla autónoma del paso 3 de ODD en las
+sesiones primarias a través de `before_agent_start`. Se apaga con `/nightmode off` y se vuelve
+a encender con `/nightmode on`. La sesión solo interrumpe por `request_secret`, por el
+consentimiento propiedad del proveedor o por un bloqueador irreversible sin un camino seguro;
+las demás decisiones reversibles se registran con su racional y alternativas descartadas para
+revisarlas al cerrar la tarea.
 
 Una cola de trabajo desatendida para Gentle AI. Un bot por repositorio, corriendo ODD en
 modo full-delegation, mientras duermes.

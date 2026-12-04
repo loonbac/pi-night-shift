@@ -6,7 +6,7 @@ pumped by the Pi session the human already opened (`lib/pump/`).
 
 ## Public API (`public.mjs`)
 
-- `readNightMode({ queueDir })` → `{ mode, ownerSessionId, updatedAt }`. Missing or unreadable file means `off`.
+- `readNightMode({ queueDir })` → `{ mode, ownerSessionId, updatedAt }`. Missing or unparsable file means `on`.
 - `setNightMode({ queueDir, action, ownerSessionId, now, writeState, isProcessAlive })`.
   Returns the state, plus `alreadyActive` (ON) or `alreadyInactive` (OFF) when nothing changed.
 - `createNightModeCheckpoint(queueDir)` → async `() => boolean`. True while the state file says `on`.

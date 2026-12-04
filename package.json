@@ -1,7 +1,7 @@
 {
-  "name": "pi-night-shift",
+  "name": "gentle-pi-botify",
   "version": "0.1.0",
-  "description": "Unattended work queue for Gentle AI: one bot per repository, ODD in full-delegation, recorded and verified decisions, morning report.",
+  "description": "Gentle Pi botify: autonomous ODD by default for Gentle Pi. Decides reversible questions, records each decision with its rationale and rejected alternatives, and interrupts only for credentials, provider consent, or irreversible blockers. Night queue, recorded decisions, and morning report included.",
   "keywords": ["pi-package", "gentle-ai", "odd", "agents"],
   "license": "MIT",
   "type": "module",
