@@ -91,3 +91,6 @@ L4. T1 executed: `lib/worktree/` created and `create-worktree.mjs`, `create-work
 pieces) and `tmux-session-name.mjs` (tmux-only, dies in T4). `lib/session/public.mjs` re-exports
 `createWorktree`, `removeWorktree` and `WorktreeError` from `lib/worktree/public.mjs`, so
 `lib/watchdog/revert-item-worktree.mjs` keeps working unchanged. Commit: pending (parent owns it).
+
+L5. Slice plan: T1 (fa60f4e) plus T2 (f1b9bfa) are slice one at roughly 848 lines, so delivery
+uses chained PRs; T3 is slice two.
