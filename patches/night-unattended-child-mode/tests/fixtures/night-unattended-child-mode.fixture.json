@@ -1,0 +1,17 @@
+{
+	"version": "5.1.0",
+	"note": "Pristine digests of the gentle-pi 5.1.0 bytes this module's anchors are written against. extensions/gentle-ai.ts is the bytes WITH same-clone-worktree-fence applied (its md5Patched febab79230d8fb833a62807a8a3b5441 is this module's pristine): this module composes strictly after that one. md5 identifies the bytes the patch reads; sha256 is what the tests verify at run time against the resolved pristine source. The md5Patched below are the exact bytes this version writes, produced by the patch itself and pinned here so a drift in any anchor or replacement is a test failure, not a silent change.",
+	"files": {
+		"lib/agents-runner.ts": {
+			"md5": "a9b02027ba77a718d19a9bf83adf63a9",
+			"sha256": "2ed394e79c2b90eed1595712d3452d1fbe7868ca226d8d10b8020bca1aecb748",
+			"md5Patched": "0792a711e4cb5088c153f9bff720112c"
+		},
+		"extensions/gentle-ai.ts": {
+			"md5": "febab79230d8fb833a62807a8a3b5441",
+			"sha256": "033cf905a6120c0c95bd7fe469368722d01002268a56c4bbcbb205c775f547f5",
+			"md5Patched": "90b33b931912526a545b4e6b99179b0e",
+			"pristineOf": "same-clone-worktree-fence"
+		}
+	}
+}

@@ -1,0 +1,15 @@
+{
+  "name": "pi-night-unattended-child-mode-patch",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Night unattended child mode patch for gentle-pi 5.1.0: a subagent child applies the launching session's settled permission mode (carried through the env the runner already forwards) instead of a hardcoded \"normal\", so the outside-path fence does not stall forever on a headless confirm.",
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^5.9.3"
+  }
+}
