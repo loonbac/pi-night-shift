@@ -8,6 +8,8 @@ session orchestrates itself.
 
 - `claimNextNightItem({ queueDir, ownerSessionId, isProcessAlive? })` → `{ item, brief } | { item: null, reason }`
 - `finishNightItem({ queueDir, id, outcome, commitSha?, reason?, decisions?, ownerSessionId? })` → record
+- `createLoopGuard({ maxSteps?, maxConsecutiveStalls?, maxItemAttempts? })` — explicit anti-loop state machine (`getState`, `recordClaim`, `recordOutcome`, `requestNextStep`, `resetIfDrained`)
+- `LOOP_GUARD_STATES` — frozen `["running", "drained", "escalated"]`
 - `MissingOutcomeFieldError` — thrown when a required field is missing for the outcome
 
 ## Allowed imports
@@ -23,6 +25,11 @@ Only from `lib/queue`, `lib/nightmode`, and `lib/preamble`. No tmux, no `lib/ses
 - Transitions go through the queue module; never writes JSON directly.
 - Machine-stable `reason` strings: `night-mode-off`, `queue-empty`, `another-owner`,
   `already-claimed`.
+- `createLoopGuard` never halts on cost or token budget; it exits cleanly (`drained`) when no
+  queued items remain, and escalates once (`escalated`) with a clear reason when total
+  auto-pump steps (`maxSteps`), consecutive stalled outcomes (`maxConsecutiveStalls`), or
+  per-item claim attempts (`maxItemAttempts`) exceed their caps. `resetIfDrained` resets caps
+  when new work arrives after draining.
 
 ## Where to add things
 

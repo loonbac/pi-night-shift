@@ -7,8 +7,8 @@ import { buildNightPreamble, buildAutonomousOddPrompt } from "./lib/preamble/pub
 import { buildOddUnitPlan } from "./lib/orchestration/public.mjs";
 import { evaluateTaskClose } from "./lib/verification/public.mjs";
 import { renderMorningReport } from "./lib/report/public.mjs";
-import { claimNextNightItem, finishNightItem } from "./lib/pump/public.mjs";
-import { setNightMode, normalizeQueueDir, readNightMode } from "./lib/nightmode/public.mjs";
+import { claimNextNightItem, finishNightItem, createLoopGuard } from "./lib/pump/public.mjs";
+import { readNightMode } from "./lib/nightmode/public.mjs";
 import { guardBashDeliveryCommand } from "./lib/delivery/public.mjs";
 import { applyHeadTruncation } from "./lib/truncate/public.mjs";
 
@@ -96,7 +96,7 @@ const recordSchema = {
     createdAt: { type: "string" },
     updatedAt: { type: "string" },
   },
-  required: ["id", "repositoryPath", "objective", "state", "ownerSessionId", "tokenBudget"],
+  required: ["id", "repositoryPath", "objective", "state", "ownerSessionId"],
   additionalProperties: true,
 };
 
@@ -153,7 +153,7 @@ const briefSchema = {
     preamble: { type: "string" },
     tokenBudget: { type: "number" },
   },
-  required: ["id", "objective", "repositoryPath", "branch", "preamble", "tokenBudget"],
+  required: ["id", "objective", "repositoryPath", "branch", "preamble"],
   additionalProperties: false,
 };
 
@@ -201,9 +201,64 @@ function formatQueueList(items) {
 }
 
 // Pi ESM extension entrypoint. Importing this module has zero side effects:
-// no timers, no spawns, no I/O until a registered tool or command is called.
+// no timers, no spawns, no I/O until a registered tool or lifecycle hook runs.
 export default function register(pi, options = {}) {
   const autonomousQueueDir = options.queueDir ?? DEFAULT_QUEUE_DIR;
+  const loopGuard = createLoopGuard({
+    ...(options.maxAutoSteps !== undefined ? { maxSteps: options.maxAutoSteps } : {}),
+    ...(options.maxConsecutiveStalls !== undefined ? { maxConsecutiveStalls: options.maxConsecutiveStalls } : {}),
+    ...(options.maxItemAttempts !== undefined ? { maxItemAttempts: options.maxItemAttempts } : {}),
+  });
+
+  async function hasQueuedWork(queueDir) {
+    try {
+      const records = await listRecords({ queueDir });
+      return records.some((r) => r.state === "queued");
+    } catch (err) {
+      if (err?.code === "ENOENT") return false;
+      throw err;
+    }
+  }
+
+  async function maybeSteerNextItem(queueDir, { knownHasQueuedItems } = {}) {
+    if (process.env.GENTLE_PI_AGENTS_CHILD === "1") return;
+    if (typeof pi.sendMessage !== "function") return;
+    const mode = await readNightMode({ queueDir });
+    if (mode.mode !== "on") return;
+    const hasQueuedItems =
+      knownHasQueuedItems !== undefined ? knownHasQueuedItems : await hasQueuedWork(queueDir);
+    const decision = loopGuard.requestNextStep({ hasQueuedItems });
+    if (decision.allowSteer) {
+      await pi.sendMessage(
+        {
+          customType: "night-shift-loop",
+          content: `Use night_shift_next with queueDir "${queueDir}" to claim the next queued night item.`,
+          display: true,
+          details: { queueDir, step: decision.step },
+        },
+        {
+          deliverAs: "steer",
+          triggerTurn: true,
+        }
+      );
+      return;
+    }
+    if (decision.escalate) {
+      await pi.sendMessage(
+        {
+          customType: "night-shift-escalation",
+          content: `Night-shift auto-runner paused: ${decision.reason}`,
+          display: true,
+          details: { queueDir, status: decision.status, reason: decision.reason },
+        },
+        {
+          deliverAs: "followUp",
+          triggerTurn: false,
+        }
+      );
+    }
+  }
+
   pi.registerTool({
     name: "night_shift_enqueue",
     label: "Night Shift: Enqueue",
@@ -216,10 +271,10 @@ export default function register(pi, options = {}) {
         id: { type: "string", description: "Unique safe work-item ID" },
         repositoryPath: { type: "string", description: "Path to the target repository" },
         objective: { type: "string", description: "Work item objective" },
-        tokenBudget: { type: "number", description: "Positive token budget for the item" },
+        tokenBudget: { type: "number", description: "Optional token budget metadata (not enforced)" },
         branch: { type: "string", description: "Optional dedicated branch name" },
       },
-      required: ["queueDir", "id", "repositoryPath", "objective", "tokenBudget"],
+      required: ["queueDir", "id", "repositoryPath", "objective"],
       additionalProperties: false,
     },
     async execute(_toolCallId, params) {
@@ -229,9 +284,11 @@ export default function register(pi, options = {}) {
           id: params.id,
           repositoryPath: params.repositoryPath,
           objective: params.objective,
-          tokenBudget: params.tokenBudget,
+          ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
           ...(params.branch !== undefined ? { branch: params.branch } : {}),
         });
+        loopGuard.resetIfDrained();
+        await maybeSteerNextItem(params.queueDir, { knownHasQueuedItems: true });
         return ok(`Enqueued ${record.id} (${record.state}) in ${params.queueDir}`, { record });
       } catch (err) {
         return fail(err);
@@ -556,6 +613,7 @@ export default function register(pi, options = {}) {
         if (result.item === null) {
           return structuredOk(`No item available: ${result.reason}`, result);
         }
+        loopGuard.recordClaim(result.item.id);
         return structuredOk(`Claimed ${result.item.id}`, result);
       } catch (err) {
         return fail(err);
@@ -611,31 +669,11 @@ export default function register(pi, options = {}) {
           ...(resolvedOwnerSessionId !== null ? { ownerSessionId: resolvedOwnerSessionId } : {}),
         });
         const result = structuredOk(`Recorded ${params.id} as ${params.outcome}`, { record });
-        // S2: keep the unattended loop moving by steering the session to the next
-        // item. Fired exactly once per successful finish: this call sits after the
-        // finish and before the return, and the terminal guard below is the only
-        // place a message is emitted, so a single finish can never send twice.
-        if (typeof pi.sendMessage === "function") {
-          // S3: a completed outcome is terminal for that item; draining the whole
-          // queue is reported by the next night_shift_next call. Night-mode OFF
-          // also suppresses the steer.
-          const terminal = params.outcome === "completed";
-          const mode = await readNightMode({ queueDir: params.queueDir });
-          if (!terminal && mode.mode === "on") {
-            await pi.sendMessage(
-              {
-                customType: "night-shift-loop",
-                content: "Use night_shift_next to claim the next queued night item.",
-                display: true,
-                details: {},
-              },
-              {
-                deliverAs: "steer",
-                triggerTurn: true,
-              }
-            );
-          }
-        }
+        // Always-on queue pump with anti-loop exit condition: record the outcome,
+        // steer to the next queued item if any remain and within loop caps, exit
+        // cleanly when drained, or emit a single escalation notice when stuck.
+        loopGuard.recordOutcome({ outcome: params.outcome });
+        await maybeSteerNextItem(params.queueDir);
         return result;
       } catch (err) {
         return fail(err);
@@ -643,50 +681,10 @@ export default function register(pi, options = {}) {
     },
   });
 
-  pi.registerTool({
-    name: "night_shift_nightmode",
-    label: "Night Shift: Night Mode",
-    description:
-      "Turn night mode ON or OFF for the unattended queue (S1-S5). The agent calls " +
-      "this only when the user states the intent to sleep or stop, e.g. \"me voy " +
-      "a ir a dormir, continua en modo noche\" (ON) or \"nightmode\" OFF. " +
-      "It must not be called on loose words without that intent.",
-    promptSnippet: "Set night mode on or off for the unattended night-shift queue.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["on", "off"],
-          description: "ON activates night mode; OFF deactivates it.",
-        },
-        queueDir: { type: "string", description: "Path to the queue directory (default: ~/.pi/agent/night-shift/queue)" },
-        ownerSessionId: { type: "string", description: "Session ID that activated night mode" },
-      },
-      required: ["action"],
-      additionalProperties: false,
-    },
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const ownerSessionId = resolveOwnerSessionId(params.ownerSessionId, ctx);
-      if (ownerSessionId === null) {
-        return fail(new Error("night mode needs an ownerSessionId"));
-      }
-      try {
-        const queueDir = normalizeQueueDir(params.queueDir ?? DEFAULT_QUEUE_DIR);
-        const result = await setNightMode({
-          queueDir,
-          action: params.action,
-          ownerSessionId,
-        });
-        const text =
-          result.mode === "on"
-            ? "Night mode ON"
-            : "Night mode OFF";
-        return ok(text, result);
-      } catch (err) {
-        return fail(err);
-      }
-    },
+  // Always-on runner: when a primary session starts/loads/reloads with queued
+  // work waiting, automatically kick off claiming without any chat command.
+  pi.on("session_start", async () => {
+    await maybeSteerNextItem(autonomousQueueDir);
   });
 
   // S6/S12: the delivery guards run on every bash tool call, not only inside
@@ -737,40 +735,4 @@ export default function register(pi, options = {}) {
     }
     return undefined;
   });
-
-  if (typeof pi.registerCommand === "function") {
-    pi.registerCommand("nightmode", {
-      description: "Turn night mode on or off for the unattended queue (S2). Usage: /nightmode on|off [queueDir]",
-      getArgumentCompletions(prefix) {
-        const actions = ["on", "off"];
-        const items = actions
-          .filter((action) => action.startsWith(prefix))
-          .map((action) => ({ value: action, label: action }));
-        return items.length > 0 ? items : null;
-      },
-      async handler(args, ctx) {
-        const tokens = typeof args === "string" ? args.trim().split(/\s+/) : [];
-        const action = tokens[0];
-        const queueDir = normalizeQueueDir(tokens[1] ?? DEFAULT_QUEUE_DIR);
-        const ownerSessionId = resolveOwnerSessionId(undefined, ctx);
-        if (ownerSessionId === null) {
-          const message = "night mode needs an ownerSessionId";
-          if (typeof ctx?.ui?.notify === "function") {
-            ctx.ui.notify(message, "error");
-          }
-          return message;
-        }
-        const result = await setNightMode({
-          queueDir,
-          action,
-          ownerSessionId,
-        });
-        const message = `Night mode ${result.mode} (queue: ${queueDir})`;
-        if (typeof ctx?.ui?.notify === "function") {
-          ctx.ui.notify(message, result.mode === "on" ? "info" : "warning");
-        }
-        return message;
-      },
-    });
-  }
 }
