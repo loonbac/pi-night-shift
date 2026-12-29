@@ -6,7 +6,7 @@ import path from "node:path";
 import register from "./extension.mjs";
 import { writeNightMode } from "./lib/nightmode/public.mjs";
 import { buildAutonomousOddPrompt } from "./lib/preamble/public.mjs";
-import { advanceRecord } from "./lib/queue/public.mjs";
+import { advanceRecord, createRecord } from "./lib/queue/public.mjs";
 
 const EXPECTED_TOOL_NAMES = [
   "night_shift_enqueue",
@@ -18,7 +18,6 @@ const EXPECTED_TOOL_NAMES = [
   "night_shift_report",
   "night_shift_next",
   "night_shift_finish",
-  "night_shift_nightmode",
 ];
 
 function createFakePi({ withRegisterCommand = true } = {}) {
@@ -57,8 +56,8 @@ test("importing extension.mjs exports a register function with zero side effects
   assert.equal(typeof register, "function");
 });
 
-test("register(pi) registers all 10 tools with valid JSON Schema parameters and exactly the /nightmode command", () => {
-  const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
+test("register(pi) registers all 9 tools with valid JSON Schema parameters and no chat command", () => {
+  const { pi, tools, commands, handlers } = createFakePi({ withRegisterCommand: true });
   register(pi);
 
   assert.deepEqual([...tools.keys()].sort(), [...EXPECTED_TOOL_NAMES].sort());
@@ -77,37 +76,16 @@ test("register(pi) registers all 10 tools with valid JSON Schema parameters and 
     assert.ok(Array.isArray(tool.parameters?.required));
   }
 
-  assert.deepEqual([...commands.keys()].sort(), ["nightmode"]);
-  const cmd = commands.get("nightmode");
-  assert.equal(typeof cmd.description, "string");
-  assert.ok(cmd.description.length > 0);
-  assert.equal(typeof cmd.handler, "function");
-  assert.equal(typeof cmd.getArgumentCompletions, "function");
-});
-
-test("S2: /nightmode getArgumentCompletions advertises on|off in the argument menu", () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  const complete = (prefix) => cmd.getArgumentCompletions(prefix);
-
-  assert.deepEqual(complete(""), [
-    { value: "on", label: "on" },
-    { value: "off", label: "off" },
-  ]);
-  assert.deepEqual(complete("o"), [
-    { value: "on", label: "on" },
-    { value: "off", label: "off" },
-  ]);
-  assert.deepEqual(complete("on"), [{ value: "on", label: "on" }]);
-  assert.deepEqual(complete("of"), [{ value: "off", label: "off" }]);
-  assert.equal(complete("x"), null);
+  assert.equal(commands.size, 0, "always-on runner must not register /nightmode");
+  assert.ok((handlers.get("session_start") ?? []).length >= 1, "session_start handler must be registered");
 });
 
 test("register(pi) succeeds when pi.registerCommand is absent", () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: false });
+  const { pi, tools, commands, handlers } = createFakePi({ withRegisterCommand: false });
   register(pi);
   assert.equal(tools.size, EXPECTED_TOOL_NAMES.length);
+  assert.equal(commands.size, 0);
+  assert.ok((handlers.get("session_start") ?? []).length >= 1, "session_start handler must be registered");
 });
 
 
@@ -496,13 +474,34 @@ test("night_shift_next and night_shift_finish call onUpdate with the real object
   }
 });
 
-async function setupFinishScenario() {
-  const { pi, tools, sentMessages } = createFakePi({ withRegisterCommand: true });
-  register(pi);
+async function withChildFlagUnset(fn) {
+  const prev = process.env.GENTLE_PI_AGENTS_CHILD;
+  delete process.env.GENTLE_PI_AGENTS_CHILD;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
+    else process.env.GENTLE_PI_AGENTS_CHILD = prev;
+  }
+}
+
+async function setupFinishScenario(options = {}) {
+  const { pi, tools, sentMessages, handlers } = createFakePi({ withRegisterCommand: true });
+  register(pi, options);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-fwd-"));
   const queueDir = path.join(root, "queue");
   await fs.mkdir(queueDir, { recursive: true });
-  return { pi, tools, sentMessages, root, queueDir };
+  return { pi, tools, sentMessages, handlers, root, queueDir };
+}
+
+async function enqueueItem(tools, queueDir, id, extra = { tokenBudget: 1000 }) {
+  return tools.get("night_shift_enqueue").execute(
+    `call-enq-${id}`,
+    { queueDir, id, repositoryPath: "/tmp/r", objective: "o", ...extra },
+    undefined,
+    undefined,
+    {}
+  );
 }
 
 function assertSteerMessageShape(sent) {
@@ -519,70 +518,147 @@ function assertSteerMessageShape(sent) {
   assert.equal(typeof message.text, "undefined", "the first argument has no text key");
 }
 
-test("S2: night_shift_finish sends a two-argument steer message naming night_shift_next for a non-terminal outcome", async () => {
+function assertEscalationMessageShape(sent) {
+  assert.equal(sent.length, 2, "sendMessage must take exactly two arguments");
+  const [message, options] = sent;
+  assert.equal(message.customType, "night-shift-escalation");
+  assert.equal(typeof message.content, "string");
+  assert.ok(message.content.length > 0);
+  assert.equal(message.display, true);
+  assert.equal(typeof message.details, "object");
+  assert.equal(options.triggerTurn, false);
+}
+
+test("S2: night_shift_finish sends a two-argument steer message naming night_shift_next when another queued item remains (blocked)", async () => {
   const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
   try {
-    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S2", updatedAt: new Date().toISOString() });
-    await tools.get("night_shift_enqueue").execute(
-      "call-fwd-e",
-      { queueDir, id: "item-s2", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
-      undefined,
-      undefined,
-      {}
-    );
-    await tools.get("night_shift_next").execute(
-      "call-fwd-n",
-      { queueDir, ownerSessionId: "sess-S2" },
-      undefined,
-      undefined,
-      {}
-    );
+    await withChildFlagUnset(async () => {
+      await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S2", updatedAt: new Date().toISOString() });
+      await enqueueItem(tools, queueDir, "item-s2");
+      await enqueueItem(tools, queueDir, "item-s2-next");
+      // Enqueue now steers immediately; clear before asserting finish behavior.
+      sentMessages.length = 0;
 
-    const finishRes = await tools.get("night_shift_finish").execute(
-      "call-fwd-f",
-      { queueDir, id: "item-s2", outcome: "blocked", reason: "needs-human-input" },
-      undefined,
-      undefined,
-      {}
-    );
-    assert.equal(finishRes.isError, undefined);
-    assert.equal(sentMessages.length, 1, "exactly one steer message must be sent");
-    assertSteerMessageShape(sentMessages[0]);
-    assert.match(sentMessages[0][0].content, /night_shift_next/);
+      await tools.get("night_shift_next").execute(
+        "call-fwd-n",
+        { queueDir, ownerSessionId: "sess-S2" },
+        undefined,
+        undefined,
+        {}
+      );
+
+      const finishRes = await tools.get("night_shift_finish").execute(
+        "call-fwd-f",
+        { queueDir, id: "item-s2", outcome: "blocked", reason: "needs-human-input" },
+        undefined,
+        undefined,
+        {}
+      );
+      assert.equal(finishRes.isError, undefined);
+      assert.equal(sentMessages.length, 1, "exactly one steer message must be sent");
+      assertSteerMessageShape(sentMessages[0]);
+      assert.match(sentMessages[0][0].content, /night_shift_next/);
+    });
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
 
-test("S3: night_shift_finish sends no steer message when the outcome is completed (terminal)", async () => {
+test("S3: night_shift_finish steers to the next item on completed/failed when another queued item remains", async () => {
   const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
   try {
-    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S3", updatedAt: new Date().toISOString() });
-    await tools.get("night_shift_enqueue").execute(
-      "call-fwd-e2",
-      { queueDir, id: "item-s3", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
-      undefined,
-      undefined,
-      {}
-    );
-    await tools.get("night_shift_next").execute(
-      "call-fwd-n2",
-      { queueDir, ownerSessionId: "sess-S3" },
-      undefined,
-      undefined,
-      {}
-    );
-    await advanceRecord({ queueDir, id: "item-s3", event: "START" });
+    await withChildFlagUnset(async () => {
+      await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S3", updatedAt: new Date().toISOString() });
+      await enqueueItem(tools, queueDir, "item-s3");
+      await enqueueItem(tools, queueDir, "item-s3-b");
+      sentMessages.length = 0;
 
-    const finishRes = await tools.get("night_shift_finish").execute(
-      "call-fwd-f2",
-      { queueDir, id: "item-s3", outcome: "completed", commitSha: "abc456" },
-      undefined,
-      undefined,
-      {}
-    );
-    assert.equal(finishRes.isError, undefined);
-    assert.equal(sentMessages.length, 0, "no steer message for a completed (terminal) outcome");
+      await tools.get("night_shift_next").execute(
+        "call-fwd-n2",
+        { queueDir, ownerSessionId: "sess-S3" },
+        undefined,
+        undefined,
+        {}
+      );
+      await advanceRecord({ queueDir, id: "item-s3", event: "START" });
+
+      const finishRes = await tools.get("night_shift_finish").execute(
+        "call-fwd-f2",
+        { queueDir, id: "item-s3", outcome: "completed", commitSha: "abc456" },
+        undefined,
+        undefined,
+        {}
+      );
+      assert.equal(finishRes.isError, undefined);
+      assert.equal(sentMessages.length, 1, "one steer to the remaining queued item");
+      assertSteerMessageShape(sentMessages[0]);
+      assert.match(sentMessages[0][0].content, /night_shift_next/);
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: night_shift_finish steers to the next item on failed when another queued item remains", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await withChildFlagUnset(async () => {
+      await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S3f", updatedAt: new Date().toISOString() });
+      await enqueueItem(tools, queueDir, "item-s3f");
+      await enqueueItem(tools, queueDir, "item-s3f-next");
+      sentMessages.length = 0;
+
+      await tools.get("night_shift_next").execute(
+        "call-fwd-nf",
+        { queueDir, ownerSessionId: "sess-S3f" },
+        undefined,
+        undefined,
+        {}
+      );
+
+      const finishRes = await tools.get("night_shift_finish").execute(
+        "call-fwd-ff",
+        { queueDir, id: "item-s3f", outcome: "failed", reason: "boom" },
+        undefined,
+        undefined,
+        {}
+      );
+      assert.equal(finishRes.isError, undefined);
+      assert.equal(sentMessages.length, 1, "one steer to the remaining queued item");
+      assertSteerMessageShape(sentMessages[0]);
+      assert.match(sentMessages[0][0].content, /night_shift_next/);
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S3: night_shift_finish sends no steer message when the queue is drained (exit condition)", async () => {
+  const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
+  try {
+    await withChildFlagUnset(async () => {
+      await writeNightMode({ queueDir, mode: "on", ownerSessionId: "sess-S3", updatedAt: new Date().toISOString() });
+      await enqueueItem(tools, queueDir, "item-s3");
+      sentMessages.length = 0;
+      await tools.get("night_shift_next").execute(
+        "call-fwd-n2",
+        { queueDir, ownerSessionId: "sess-S3" },
+        undefined,
+        undefined,
+        {}
+      );
+      await advanceRecord({ queueDir, id: "item-s3", event: "START" });
+
+      const finishRes = await tools.get("night_shift_finish").execute(
+        "call-fwd-f2",
+        { queueDir, id: "item-s3", outcome: "completed", commitSha: "abc456" },
+        undefined,
+        undefined,
+        {}
+      );
+      assert.equal(finishRes.isError, undefined);
+      assert.equal(sentMessages.length, 0, "no steer message when the queue is drained");
+    });
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -591,31 +667,29 @@ test("S3: night_shift_finish sends no steer message when the outcome is complete
 test("S3: night_shift_finish sends no steer message when night mode is off", async () => {
   const { tools, sentMessages, root, queueDir } = await setupFinishScenario();
   try {
-    await writeNightMode({ queueDir, mode: "off", ownerSessionId: "sess-S3off", updatedAt: new Date().toISOString() });
-    await tools.get("night_shift_enqueue").execute(
-      "call-fwd-e3",
-      { queueDir, id: "item-s3off", repositoryPath: "/tmp/r", objective: "o", tokenBudget: 1000 },
-      undefined,
-      undefined,
-      {}
-    );
-    await tools.get("night_shift_claim").execute(
-      "call-fwd-c3",
-      { queueDir, id: "item-s3off", ownerSessionId: "sess-S3off" },
-      undefined,
-      undefined,
-      {}
-    );
+    await withChildFlagUnset(async () => {
+      await writeNightMode({ queueDir, mode: "off", ownerSessionId: "sess-S3off", updatedAt: new Date().toISOString() });
+      await enqueueItem(tools, queueDir, "item-s3off");
+      await enqueueItem(tools, queueDir, "item-s3off-next");
+      sentMessages.length = 0;
+      await tools.get("night_shift_claim").execute(
+        "call-fwd-c3",
+        { queueDir, id: "item-s3off", ownerSessionId: "sess-S3off" },
+        undefined,
+        undefined,
+        {}
+      );
 
-    const finishRes = await tools.get("night_shift_finish").execute(
-      "call-fwd-f3",
-      { queueDir, id: "item-s3off", outcome: "blocked", reason: "needs-human-input" },
-      undefined,
-      undefined,
-      {}
-    );
-    assert.equal(finishRes.isError, undefined);
-    assert.equal(sentMessages.length, 0, "no steer message when night mode is off");
+      const finishRes = await tools.get("night_shift_finish").execute(
+        "call-fwd-f3",
+        { queueDir, id: "item-s3off", outcome: "blocked", reason: "needs-human-input" },
+        undefined,
+        undefined,
+        {}
+      );
+      assert.equal(finishRes.isError, undefined);
+      assert.equal(sentMessages.length, 0, "no steer message when night mode is off");
+    });
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -649,61 +723,8 @@ test("night_shift_finish surfaces MissingOutcomeFieldError through the fail help
   }
 });
 
-test("S1/S9: night_shift_nightmode schema requires action, allows optional queueDir/ownerSessionId, and restricts additionalProperties", () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_nightmode");
-  assert.ok(tool, "night_shift_nightmode must be registered");
-  assert.equal(tool.parameters.type, "object");
-  assert.deepEqual(tool.parameters.required, ["action"]);
-  assert.equal(tool.parameters.properties.action.type, "string");
-  assert.deepEqual(tool.parameters.properties.action.enum, ["on", "off"]);
-  assert.equal(tool.parameters.properties.queueDir.type, "string");
-  assert.equal(tool.parameters.properties.ownerSessionId.type, "string");
-  assert.equal(tool.parameters.additionalProperties, false);
-  assert.match(tool.description, /me voy a ir a dormir, continua en modo noche/);
-  assert.match(tool.description, /nightmode/);
-});
-
-test("S1/S9: night_shift_nightmode ON/OFF writes state and leaves it readable via the state file", async () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-nightmode-"));
-  try {
-    const queueDir = path.join(root, "queue");
-    const on = await tool.execute(
-      "call-nightmode-on",
-      { action: "on", queueDir, ownerSessionId: "bot-a" },
-      undefined,
-      undefined,
-      {}
-    );
-    assert.equal(on.isError, undefined);
-    assert.equal(on.details.mode, "on");
-    const stateFile = path.join(queueDir, "nightmode.json");
-    const parsed = JSON.parse(await fs.readFile(stateFile, "utf8"));
-    assert.equal(parsed.mode, "on");
-    assert.equal(parsed.ownerSessionId, "bot-a");
-
-    const off = await tool.execute(
-      "call-nightmode-off",
-      { action: "off", queueDir, ownerSessionId: "bot-a" },
-      undefined,
-      undefined,
-      {}
-    );
-    assert.equal(off.isError, undefined);
-    assert.equal(off.details.mode, "off");
-    const parsedOff = JSON.parse(await fs.readFile(stateFile, "utf8"));
-    assert.equal(parsedOff.mode, "off");
-  } finally {
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
 test("S5: register(pi) leaves the default queue state untouched and starts nothing", async () => {
-  const { pi, tools, commands } = createFakePi({ withRegisterCommand: true });
+  const { pi, tools, commands, handlers } = createFakePi({ withRegisterCommand: true });
   const defaultQueueDir = path.join(os.homedir(), ".pi", "agent", "night-shift", "queue");
   const statePath = path.join(defaultQueueDir, "nightmode.json");
   let existedBefore = false;
@@ -715,7 +736,8 @@ test("S5: register(pi) leaves the default queue state untouched and starts nothi
   }
   register(pi);
   assert.equal(tools.size, EXPECTED_TOOL_NAMES.length);
-  assert.ok(commands.has("nightmode"), "nightmode command must be registered");
+  assert.equal(commands.size, 0, "no chat command registered");
+  assert.ok((handlers.get("session_start") ?? []).length >= 1, "session_start handler must be registered");
   let existsAfter = false;
   try {
     await fs.access(statePath);
@@ -725,189 +747,6 @@ test("S5: register(pi) leaves the default queue state untouched and starts nothi
   }
   assert.equal(existsAfter, existedBefore, "register must not create or alter the default night mode state");
 });
-
-test("S2: /nightmode command handler turns night mode ON and OFF with the default queueDir (env session)", async () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  assert.ok(cmd, "/nightmode command must be registered");
-  assert.equal(typeof cmd.handler, "function");
-
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-nightmode-"));
-  const prev = process.env.PI_SESSION_ID;
-  process.env.PI_SESSION_ID = "cmd-session-1";
-  try {
-    const queueDir = path.join(root, "queue");
-    const onOut = await cmd.handler(`on ${queueDir}`, {});
-    assert.match(onOut, /on/);
-    const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-    assert.equal(parsed.mode, "on");
-    assert.equal(parsed.ownerSessionId, "cmd-session-1");
-    const offOut = await cmd.handler(`off ${queueDir}`, {});
-    assert.match(offOut, /off/);
-    const parsedOff = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-    assert.equal(parsedOff.mode, "off");
-  } finally {
-    if (prev === undefined) delete process.env.PI_SESSION_ID;
-    else process.env.PI_SESSION_ID = prev;
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-test("S2: /nightmode command handler notifies through ctx.ui.notify with mode, queueDir and level", async () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  assert.ok(cmd, "/nightmode command must be registered");
-
-  const notifyCalls = [];
-  const fakeCtx = {
-    ui: {
-      notify(message, level) {
-        notifyCalls.push({ message, level });
-      },
-    },
-  };
-
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-notify-"));
-  const prev = process.env.PI_SESSION_ID;
-  process.env.PI_SESSION_ID = "cmd-notify-session";
-  try {
-    const queueDir = path.join(root, "queue");
-    const onOut = await cmd.handler(`on ${queueDir}`, fakeCtx);
-    assert.match(onOut, /on/);
-    assert.equal(notifyCalls.length, 1, "notify must be called exactly once for on");
-    assert.match(notifyCalls[0].message, /on/);
-    assert.ok(notifyCalls[0].message.includes(queueDir), "message must include the queueDir");
-    assert.equal(notifyCalls[0].level, "info");
-
-    const offOut = await cmd.handler(`off ${queueDir}`, fakeCtx);
-    assert.match(offOut, /off/);
-    assert.equal(notifyCalls.length, 2, "notify must be called exactly once for off");
-    assert.match(notifyCalls[1].message, /off/);
-    assert.ok(notifyCalls[1].message.includes(queueDir), "message must include the queueDir");
-    assert.equal(notifyCalls[1].level, "warning");
-  } finally {
-    if (prev === undefined) delete process.env.PI_SESSION_ID;
-    else process.env.PI_SESSION_ID = prev;
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-test("S2: /nightmode command handler notifies the ownerSessionId error as level error and still returns the string", async () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  assert.ok(cmd, "/nightmode command must be registered");
-
-  const notifyCalls = [];
-  const fakeCtx = {
-    ui: {
-      notify(message, level) {
-        notifyCalls.push({ message, level });
-      },
-    },
-  };
-
-  const prev = process.env.PI_SESSION_ID;
-  delete process.env.PI_SESSION_ID;
-  try {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-notify-err-"));
-    const out = await cmd.handler(`on ${path.join(root, "queue")}`, fakeCtx);
-    assert.match(out, /ownerSessionId/);
-    assert.equal(notifyCalls.length, 1);
-    assert.match(notifyCalls[0].message, /ownerSessionId/);
-    assert.equal(notifyCalls[0].level, "error");
-    await fs.rm(root, { recursive: true, force: true });
-  } finally {
-    if (prev === undefined) delete process.env.PI_SESSION_ID;
-    else process.env.PI_SESSION_ID = prev;
-  }
-});
-
-test("S2: /nightmode command handler does not throw when ctx is {} (no ui.notify available)", async () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  assert.ok(cmd, "/nightmode command must be registered");
-
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-cmd-noctx-"));
-  const prev = process.env.PI_SESSION_ID;
-  process.env.PI_SESSION_ID = "cmd-noctx-session";
-  try {
-    const queueDir = path.join(root, "queue");
-    const onOut = await cmd.handler(`on ${queueDir}`, {});
-    assert.match(onOut, /on/);
-    const offOut = await cmd.handler(`off ${queueDir}`, {});
-    assert.match(offOut, /off/);
-  } finally {
-    if (prev === undefined) delete process.env.PI_SESSION_ID;
-    else process.env.PI_SESSION_ID = prev;
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-test("F3: night_shift_nightmode without ownerSessionId and without env returns an error, writes nothing, and starts nothing", async () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-f3-"));
-  const prev = process.env.PI_SESSION_ID;
-  delete process.env.PI_SESSION_ID;
-  try {
-    const queueDir = path.join(root, "queue");
-    const res = await tool.execute("call-f3", { action: "on", queueDir }, undefined, undefined, {});
-    assert.equal(res.isError, true);
-    assert.match(res.details.message, /night mode needs an ownerSessionId/);
-    await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
-  } finally {
-    if (prev === undefined) delete process.env.PI_SESSION_ID;
-    else process.env.PI_SESSION_ID = prev;
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-test("F3: night_shift_nightmode uses PI_SESSION_ID env when ownerSessionId is omitted", async () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-f3-env-"));
-  const prev = process.env.PI_SESSION_ID;
-  process.env.PI_SESSION_ID = "env-session-42";
-  try {
-    const queueDir = path.join(root, "queue");
-    const res = await tool.execute("call-f3-env", { action: "on", queueDir }, undefined, undefined, {});
-    assert.equal(res.isError, undefined);
-    assert.equal(res.details.mode, "on");
-    const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-    assert.equal(parsed.ownerSessionId, "env-session-42");
-  } finally {
-    if (prev === undefined) delete process.env.PI_SESSION_ID;
-    else process.env.PI_SESSION_ID = prev;
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-test("F3: /nightmode command without ownerSessionId or env returns an error and starts nothing", async () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-f3-cmd-"));
-  const prev = process.env.PI_SESSION_ID;
-  delete process.env.PI_SESSION_ID;
-  try {
-    const queueDir = path.join(root, "queue");
-    const out = await cmd.handler(`on ${queueDir}`, {});
-    assert.match(out, /night mode needs an ownerSessionId/);
-    await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
-  } finally {
-    if (prev === undefined) delete process.env.PI_SESSION_ID;
-    else process.env.PI_SESSION_ID = prev;
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-
 
 // --- ownerSessionId resolution from ctx.sessionManager.getSessionId() --------
 // resolveOwnerSessionId order: explicit param > ctx.sessionManager.getSessionId()
@@ -935,114 +774,48 @@ async function withPiSessionIdUnset(fn) {
   }
 }
 
-test("F-ctx: /nightmode on resolves ownerSessionId from ctx.sessionManager.getSessionId() when PI_SESSION_ID is unset", async () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-cmd-"));
-  await withPiSessionIdUnset(async () => {
-    try {
-      const queueDir = path.join(root, "queue");
-      const out = await cmd.handler(`on ${queueDir}`, createCtxWithSessionId("ctx-cmd-session"));
-      assert.match(out, /on/);
-      const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-      assert.equal(parsed.mode, "on");
-      assert.equal(parsed.ownerSessionId, "ctx-cmd-session");
-    } finally {
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-});
-
-test("F-ctx: /nightmode on fails with 'night mode needs an ownerSessionId' and writes nothing when param, ctx and env are all absent", async () => {
-  const { pi, commands } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const cmd = commands.get("nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-cmd-err-"));
-  await withPiSessionIdUnset(async () => {
-    try {
-      const queueDir = path.join(root, "queue");
-      const out = await cmd.handler(`on ${queueDir}`, {});
-      assert.match(out, /night mode needs an ownerSessionId/);
-      await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
-    } finally {
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-});
-
-test("F-ctx: night_shift_nightmode resolves ownerSessionId from ctx.sessionManager.getSessionId() when the param is omitted and PI_SESSION_ID is unset", async () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-tool-"));
-  await withPiSessionIdUnset(async () => {
-    try {
-      const queueDir = path.join(root, "queue");
-      const res = await tool.execute("call-fctx-on", { action: "on", queueDir }, undefined, undefined, createCtxWithSessionId("ctx-tool-session"));
-      assert.equal(res.isError, undefined);
-      assert.equal(res.details.mode, "on");
-      const parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-      assert.equal(parsed.mode, "on");
-      assert.equal(parsed.ownerSessionId, "ctx-tool-session");
-    } finally {
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-});
-
-test("F-ctx: night_shift_nightmode fails with 'night mode needs an ownerSessionId' and writes nothing when all three sources are absent", async () => {
-  const { pi, tools } = createFakePi({ withRegisterCommand: true });
-  register(pi);
-  const tool = tools.get("night_shift_nightmode");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-tool-err-"));
-  await withPiSessionIdUnset(async () => {
-    try {
-      const queueDir = path.join(root, "queue");
-      const res = await tool.execute("call-fctx-err", { action: "on", queueDir }, undefined, undefined, {});
-      assert.equal(res.isError, true);
-      assert.match(res.details.message, /night mode needs an ownerSessionId/);
-      await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/, "no state file must be written");
-    } finally {
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-});
-
 test("F-ctx: ownerSessionId resolution precedence is explicit param > ctx.sessionManager > PI_SESSION_ID", async () => {
   const { pi, tools } = createFakePi({ withRegisterCommand: true });
   register(pi);
-  const tool = tools.get("night_shift_nightmode");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-fctx-prec-"));
   const prev = process.env.PI_SESSION_ID;
   process.env.PI_SESSION_ID = "env-session";
   try {
     // Param beats ctx and env.
     let queueDir = path.join(root, "queue-param");
-    let res = await tool.execute(
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "setup", updatedAt: new Date().toISOString() });
+    await enqueueItem(tools, queueDir, "item-prec-1");
+    let res = await tools.get("night_shift_next").execute(
       "call-prec-1",
-      { action: "on", queueDir, ownerSessionId: "param-session" },
+      { queueDir, ownerSessionId: "param-session" },
       undefined,
       undefined,
       createCtxWithSessionId("ctx-session")
     );
     assert.equal(res.isError, undefined);
-    let parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-    assert.equal(parsed.ownerSessionId, "param-session");
+    assert.equal(res.details.item.ownerSessionId, "param-session");
 
     // ctx beats env when the param is omitted.
     queueDir = path.join(root, "queue-ctx");
-    res = await tool.execute("call-prec-2", { action: "on", queueDir }, undefined, undefined, createCtxWithSessionId("ctx-session"));
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "setup", updatedAt: new Date().toISOString() });
+    await enqueueItem(tools, queueDir, "item-prec-2");
+    res = await tools.get("night_shift_next").execute(
+      "call-prec-2",
+      { queueDir },
+      undefined,
+      undefined,
+      createCtxWithSessionId("ctx-session")
+    );
     assert.equal(res.isError, undefined);
-    parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-    assert.equal(parsed.ownerSessionId, "ctx-session");
+    assert.equal(res.details.item.ownerSessionId, "ctx-session");
 
     // Env is used when neither param nor ctx provides one.
     queueDir = path.join(root, "queue-env");
-    res = await tool.execute("call-prec-3", { action: "on", queueDir }, undefined, undefined, {});
+    await writeNightMode({ queueDir, mode: "on", ownerSessionId: "setup", updatedAt: new Date().toISOString() });
+    await enqueueItem(tools, queueDir, "item-prec-3");
+    res = await tools.get("night_shift_next").execute("call-prec-3", { queueDir }, undefined, undefined, {});
     assert.equal(res.isError, undefined);
-    parsed = JSON.parse(await fs.readFile(path.join(queueDir, "nightmode.json"), "utf8"));
-    assert.equal(parsed.ownerSessionId, "env-session");
+    assert.equal(res.details.item.ownerSessionId, "env-session");
   } finally {
     if (prev === undefined) delete process.env.PI_SESSION_ID;
     else process.env.PI_SESSION_ID = prev;
@@ -1111,7 +884,7 @@ test("F-ctx: night_shift_next fails with 'claiming an item needs an ownerSession
 
 const STRUCTURED_TOOL_NAMES = ["night_shift_list", "night_shift_next", "night_shift_finish", "night_shift_report"];
 
-test("S4: the four data-returning tools declare an outputSchema and the other six do not", () => {
+test("S4: the four data-returning tools declare an outputSchema and the other five do not", () => {
   const { pi, tools } = createFakePi({ withRegisterCommand: true });
   register(pi);
   for (const name of EXPECTED_TOOL_NAMES) {
@@ -1407,6 +1180,185 @@ test("S3: before_agent_start is skipped in a child agent (GENTLE_PI_AGENTS_CHILD
   } finally {
     if (prev === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
     else process.env.GENTLE_PI_AGENTS_CHILD = prev;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+// --- Always-on runner: session_start and enqueue auto-start, anti-loop caps ---
+
+test("always-on: session_start steers to night_shift_next with no nightmode.json and no chat command when a queued item exists", async () => {
+  const { pi, sentMessages, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-always-on-start-"));
+  try {
+    await withChildFlagUnset(async () => {
+      const queueDir = path.join(root, "queue");
+      await createRecord({
+        queueDir,
+        id: "item-start",
+        repositoryPath: "/tmp/r",
+        objective: "o",
+      });
+      // No nightmode.json exists: mode defaults to on.
+      await assert.rejects(() => fs.access(path.join(queueDir, "nightmode.json")), /ENOENT/);
+      register(pi, { queueDir });
+      const handler = handlers.get("session_start")[0];
+      assert.equal(typeof handler, "function");
+      await handler();
+      assert.equal(sentMessages.length, 1, "one steer message must be sent on session_start");
+      assertSteerMessageShape(sentMessages[0]);
+      assert.match(sentMessages[0][0].content, /night_shift_next/);
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("always-on: session_start emits 0 messages when the queue is empty", async () => {
+  const { pi, sentMessages, handlers } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-always-on-empty-"));
+  try {
+    await withChildFlagUnset(async () => {
+      const queueDir = path.join(root, "queue");
+      register(pi, { queueDir });
+      await handlers.get("session_start")[0]();
+      assert.equal(sentMessages.length, 0, "no steer message for an empty queue");
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("always-on: night_shift_enqueue without tokenBudget succeeds and immediately steers", async () => {
+  const { pi, tools, sentMessages } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-always-on-enq-"));
+  try {
+    await withChildFlagUnset(async () => {
+      const queueDir = path.join(root, "queue");
+      register(pi, { queueDir });
+      const res = await enqueueItem(tools, queueDir, "item-no-budget", {});
+      assert.equal(res.isError, undefined);
+      assert.equal(res.details.record.id, "item-no-budget");
+      assert.equal(res.details.record.tokenBudget, undefined);
+      assert.equal(sentMessages.length, 1, "enqueue must immediately steer when mode is on");
+      assertSteerMessageShape(sentMessages[0]);
+      assert.match(sentMessages[0][0].content, /night_shift_next/);
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("always-on anti-loop: maxAutoSteps caps auto-steering and emits one escalation notice", async () => {
+  const { pi, tools, sentMessages } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-anti-steps-"));
+  try {
+    await withChildFlagUnset(async () => {
+      const queueDir = path.join(root, "queue");
+      register(pi, { queueDir, maxAutoSteps: 2 });
+      await enqueueItem(tools, queueDir, "item-1");
+      await enqueueItem(tools, queueDir, "item-2");
+      await enqueueItem(tools, queueDir, "item-3");
+      await enqueueItem(tools, queueDir, "item-4");
+      const escalations = sentMessages.filter(([m]) => m.customType === "night-shift-escalation");
+      const loops = sentMessages.filter(([m]) => m.customType === "night-shift-loop");
+      assert.equal(loops.length, 2, "only maxAutoSteps steers may be emitted");
+      assert.equal(escalations.length, 1, "escalation notice fires exactly once");
+      assertEscalationMessageShape(escalations[0]);
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("always-on anti-loop: maxConsecutiveStalls stops auto-steering and emits one escalation notice", async () => {
+  const { pi, tools, sentMessages } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-anti-stalls-"));
+  try {
+    await withChildFlagUnset(async () => {
+      const queueDir = path.join(root, "queue");
+      register(pi, { queueDir, maxConsecutiveStalls: 2 });
+      await enqueueItem(tools, queueDir, "item-a");
+      await enqueueItem(tools, queueDir, "item-b");
+      await enqueueItem(tools, queueDir, "item-c");
+      await enqueueItem(tools, queueDir, "item-d");
+
+      await tools.get("night_shift_next").execute("n1", { queueDir, ownerSessionId: "sess" }, undefined, undefined, {});
+      await tools.get("night_shift_finish").execute(
+        "f1",
+        { queueDir, id: "item-a", outcome: "blocked", reason: "stall" },
+        undefined,
+        undefined,
+        {}
+      );
+      await tools.get("night_shift_next").execute("n2", { queueDir, ownerSessionId: "sess" }, undefined, undefined, {});
+      sentMessages.length = 0;
+      await tools.get("night_shift_finish").execute(
+        "f2",
+        { queueDir, id: "item-b", outcome: "blocked", reason: "stall" },
+        undefined,
+        undefined,
+        {}
+      );
+      // Further trigger must not steer and must not re-emit escalation.
+      await enqueueItem(tools, queueDir, "item-e");
+      const loops = sentMessages.filter(([m]) => m.customType === "night-shift-loop");
+      const escalations = sentMessages.filter(([m]) => m.customType === "night-shift-escalation");
+      assert.equal(loops.length, 0, "auto-steering must stop once the stall cap is hit");
+      assert.equal(escalations.length, 1, "escalation notice fires exactly once");
+      assertEscalationMessageShape(escalations[0]);
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("always-on anti-loop: maxItemAttempts stops auto-steering and emits one escalation notice", async () => {
+  const { pi, tools, sentMessages } = createFakePi({ withRegisterCommand: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "night-shift-ext-anti-attempts-"));
+  try {
+    await withChildFlagUnset(async () => {
+      const queueDir = path.join(root, "queue");
+      register(pi, { queueDir, maxItemAttempts: 2, maxConsecutiveStalls: 10 });
+      await enqueueItem(tools, queueDir, "item-loop");
+
+      await tools.get("night_shift_next").execute("n1", { queueDir, ownerSessionId: "sess" }, undefined, undefined, {});
+      await tools.get("night_shift_finish").execute(
+        "f1",
+        { queueDir, id: "item-loop", outcome: "blocked", reason: "stall" },
+        undefined,
+        undefined,
+        {}
+      );
+      await advanceRecord({ queueDir, id: "item-loop", event: "REQUEUE" });
+
+      await tools.get("night_shift_next").execute("n2", { queueDir, ownerSessionId: "sess" }, undefined, undefined, {});
+      await tools.get("night_shift_finish").execute(
+        "f2",
+        { queueDir, id: "item-loop", outcome: "blocked", reason: "stall" },
+        undefined,
+        undefined,
+        {}
+      );
+      await advanceRecord({ queueDir, id: "item-loop", event: "REQUEUE" });
+
+      await tools.get("night_shift_next").execute("n3", { queueDir, ownerSessionId: "sess" }, undefined, undefined, {});
+      sentMessages.length = 0;
+      await tools.get("night_shift_finish").execute(
+        "f3",
+        { queueDir, id: "item-loop", outcome: "blocked", reason: "stall" },
+        undefined,
+        undefined,
+        {}
+      );
+      // Further trigger must not steer and must not re-emit escalation.
+      await enqueueItem(tools, queueDir, "item-other");
+      const loops = sentMessages.filter(([m]) => m.customType === "night-shift-loop");
+      const escalations = sentMessages.filter(([m]) => m.customType === "night-shift-escalation");
+      assert.equal(loops.length, 0, "auto-steering must stop once the item attempt cap is hit");
+      assert.equal(escalations.length, 1, "escalation notice fires exactly once");
+      assertEscalationMessageShape(escalations[0]);
+    });
+  } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
 });

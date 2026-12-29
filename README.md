@@ -2,12 +2,13 @@
 
 ## Modo autónomo (ON por defecto)
 
-El modo autónomo está **ON por defecto**: inyecta la regla autónoma del paso 3 de ODD en las
-sesiones primarias a través de `before_agent_start`. Se apaga con `/nightmode off` y se vuelve
-a encender con `/nightmode on`. La sesión solo interrumpe por `request_secret`, por el
-consentimiento propiedad del proveedor o por un bloqueador irreversible sin un camino seguro;
-las demás decisiones reversibles se registran con su racional y alternativas descartadas para
-revisarlas al cerrar la tarea.
+El modo autónomo está **siempre activo por defecto**: inyecta la regla autónoma del paso 3 de
+ODD en las sesiones primarias a través de `before_agent_start`. No hay comando `/nightmode` ni
+frases de intención en el chat (`"me voy a ir a dormir..."`). Se controla desde la UI web de
+la VPS (manteniendo o cerrando sesiones de Pi); no hay notificaciones por Discord/Telegram. La
+sesión solo interrumpe por `request_secret`, por el consentimiento propiedad del proveedor o
+por un bloqueador irreversible sin un camino seguro; las demás decisiones reversibles se
+registran con su racional y alternativas descartadas para revisarlas al cerrar la tarea.
 
 Una cola de trabajo desatendida para Gentle AI. Un bot por repositorio, corriendo ODD en
 modo full-delegation, mientras duermes.
@@ -43,10 +44,12 @@ las alternativas descartadas. Todo lo demás de ODD queda intacto.
 ## El bucle nocturno
 
 El trabajo corre en la sesión de Pi que el humano ya abrió; la extensión no lanza ningún
-proceso. El modo noche se enciende con `/nightmode on` y se apaga con `/nightmode off`; el
-comando confirma el modo resultante y la cola aplicada mediante una notificación en la TUI
-(`ctx.ui.notify`, nivel `info` para ON y `warning` para OFF). Con
-el modo activo, la sesión recorre la cola con pasos explícitos:
+proceso. El runner arranca automáticamente al recibir `session_start` o `night_shift_enqueue`,
+y avanza al recibir `night_shift_finish` hasta vaciar la cola. No hay topes de coste ni de
+presupuesto: `tokenBudget` es metadato opcional, no obligatorio ni aplicado. Para evitar
+bucles infinitos, `createLoopGuard` aplica topes anti-bucle (`maxAutoSteps`,
+`maxConsecutiveStalls`, `maxItemAttempts`) y emite una escalada clara cuando el runner queda
+atascado. Con el modo activo, la sesión recorre la cola con pasos explícitos:
 
 1. `night_shift_next` — reclama el único ítem que esta sesión ahora posee y devuelve su brief.
 2. El trabajo se hace en subagentes acotados (`subagent_run`) desde esa sesión; cada ítem
@@ -61,11 +64,10 @@ merge, release, `npm publish`, cierre de issue, borrado de rama, deploy y force-
 además del push directo a `main`/`master`. Un comando que el matcher no parsea pasa sin
 bloquear: la garantía es exactamente la lista de arriba, no «nada irreversible» en general.
 
-## Tools y comando de Pi (`extension.mjs`)
+## Tools de Pi (`extension.mjs`)
 
 Al cargarse como extensión ESM de Pi (cero dependencias de runtime y cero efectos al
-importar), `extension.mjs` registra el comando `/nightmode on|off [queueDir]` (con
-autocompletado de argumentos `on`/`off` en el menú), y 10 tools:
+importar), `extension.mjs` registra 9 tools (sin comando `/nightmode`):
 
 | Tool | Propósito | Specs |
 | :--- | :--- | :--- |
@@ -78,7 +80,6 @@ autocompletado de argumentos `on`/`off` en el menú), y 10 tools:
 | `night_shift_report` | Renderiza el reporte determinista de la mañana en Markdown | S13, S25 |
 | `night_shift_next` | Reclama el único ítem que esta sesión ahora posee y devuelve su brief | S5 |
 | `night_shift_finish` | Registra el resultado de ese ítem y avanza la cola | S5–S6 |
-| `night_shift_nightmode` | Enciende/apaga el modo noche (ON/OFF) de `queueDir` (por defecto `~/.pi/agent/night-shift/queue`); ON no arranca ningún proceso, solo marca el estado | S1–S5, S9 |
 
 ## Arquitectura modular
 

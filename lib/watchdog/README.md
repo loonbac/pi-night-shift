@@ -26,6 +26,6 @@ session (`lib/pump/`), not a managed child process.
 
 ## Where to add something new
 
-A new bound (e.g. a token-budget cap) gets its own `<symbol>.mjs` + co-located
+A new bound (e.g. a retry/step bound) gets its own `<symbol>.mjs` + co-located
 `<symbol>.test.mjs` plus one check in the `watch-item.mjs` loop; shared
 internals (default clock/sleep/command runner) go in `internal/`.
